@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.3] - 2026-12-04
+
+### Added
+- **Storage Destination Editing**: Added `PUT /api/destinations/:id` backend endpoint with encrypted credential preservation (keeping stored secrets when `'********'` or blank is submitted on unchanged types), SSRF validation, active backup agent job reload (`agent:reload_jobs`), and secret retention support in `POST /api/destinations/verify`.
+- **Edit Action in Storage Destinations UI**: Added Edit actions (`EditIcon`) across both desktop table rows and mobile destination cards in `Destinations.jsx`, pre-filling existing destination details, allowing Name-only updates without forced re-verification, and prompting connection verification whenever connection parameters change.
+
+### Changed
+- **Storage Destinations Column Order**: Reordered the desktop Storage Destinations table to display **Name** first (`Name` → `Type` → `ID` → `Actions`), promoted `Name` to a semantic row header (`scope="row"`), added keyboard-scrollable region attributes, and displayed destination names in delete confirmation dialogs.
+
+### Testing
+- **Destination Edit & RBAC Tests**: Extended `master-app/backend/test/security.test.js` to verify `PUT /api/destinations/:id`, secret preservation across edits, SSRF blocking on update, missing ID (`404`), viewer RBAC (`403`), and `verify` by existing destination ID.
+
 ## [0.7.2] - 2026-12-04
 
 ### Fixed

@@ -1,6 +1,6 @@
 {
   "name": "backend",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "main": "index.js",
   "scripts": {
     "test": "node --test test/*.test.js"

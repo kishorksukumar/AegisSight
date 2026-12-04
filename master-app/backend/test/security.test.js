@@ -340,6 +340,114 @@ test('backend HTTP, credential encryption, SSRF protection, and WebSocket contro
     assert.equal(destList.length, 1);
     assert.equal(destList[0].config.secretAccessKey, '********');
 
+    // Verify editing destination preserves masked secret, rejects SSRF/missing ID, and reloads job config
+    const destEditRes = await fetch(`${base}/api/destinations/${destData.id}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sessionCookie,
+        'X-Forwarded-For': '203.0.113.20',
+      },
+      body: JSON.stringify({
+        name: 'Primary S3 Updated',
+        type: 's3',
+        config: {
+          bucket: 'bkt-v2',
+          region: 'us-east-1',
+          accessKeyId: 'AKIA123',
+          secretAccessKey: '********',
+        },
+      }),
+    });
+    assert.equal(destEditRes.status, 200);
+
+    const updatedDestListRes = await fetch(`${base}/api/destinations`, { headers: { Cookie: sessionCookie } });
+    const updatedDestList = await updatedDestListRes.json();
+    assert.equal(updatedDestList[0].name, 'Primary S3 Updated');
+    assert.equal(updatedDestList[0].config.bucket, 'bkt-v2');
+    assert.equal(updatedDestList[0].config.secretAccessKey, '********');
+
+    const agentJobsAfterEditRes = await fetch(`${base}/api/agents/agent-a/jobs`, {
+      headers: { Authorization: `Bearer ${agentAData.token}` },
+    });
+    const agentJobsAfterEdit = await agentJobsAfterEditRes.json();
+    assert.ok(agentJobsAfterEdit.jobs[0].dest_config.includes('bkt-v2'));
+    assert.ok(agentJobsAfterEdit.jobs[0].dest_config.includes('SUPERSECRET'));
+
+    const destEditSsrfRes = await fetch(`${base}/api/destinations/${destData.id}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sessionCookie,
+        'X-Forwarded-For': '203.0.113.20',
+      },
+      body: JSON.stringify({
+        name: 'Primary S3 Updated',
+        type: 's3',
+        config: {
+          endpoint: 'http://169.254.169.254/latest',
+          bucket: 'bkt-v2',
+          region: 'us-east-1',
+          accessKeyId: 'AKIA123',
+          secretAccessKey: '********',
+        },
+      }),
+    });
+    assert.equal(destEditSsrfRes.status, 400);
+
+    const destMissingEditRes = await fetch(`${base}/api/destinations/dest_nonexistent`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sessionCookie,
+        'X-Forwarded-For': '203.0.113.20',
+      },
+      body: JSON.stringify({
+        name: 'Missing',
+        type: 's3',
+        config: { bucket: 'bkt', region: 'us-east-1', accessKeyId: 'AKIA', secretAccessKey: 'SEC' },
+      }),
+    });
+    assert.equal(destMissingEditRes.status, 404);
+
+    // Verify FTP destination secret retention during edit & verify-by-id
+    const ftpCreateRes = await fetch(`${base}/api/destinations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sessionCookie,
+        'X-Forwarded-For': '203.0.113.20',
+      },
+      body: JSON.stringify({
+        name: 'Legacy FTP',
+        type: 'ftp',
+        config: { host: 'ftp.example.com', user: 'ftpuser', password: 'FtpPassword!' },
+      }),
+    });
+    const ftpData = await ftpCreateRes.json();
+    assert.equal(ftpCreateRes.status, 201);
+
+    const ftpVerifyByIdRes = await fetch(`${base}/api/destinations/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sessionCookie,
+        'X-Forwarded-For': '203.0.113.20',
+      },
+      body: JSON.stringify({
+        id: ftpData.id,
+        type: 'ftp',
+        config: { host: 'ftp.example.com', user: 'ftpuser', password: '********' },
+      }),
+    });
+    assert.equal(ftpVerifyByIdRes.status, 200);
+
+    const ftpDeleteRes = await fetch(`${base}/api/destinations/${ftpData.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.20' },
+    });
+    assert.equal(ftpDeleteRes.status, 200);
+
     const tzRes = await fetch(`${base}/api/settings/timezone`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
@@ -379,6 +487,12 @@ test('backend HTTP, credential encryption, SSRF protection, and WebSocket contro
       const r = await fetch(`${base}${adminRoute}`, { headers: { Cookie: viewerCookie } });
       assert.equal(r.status, 403, `Expected 403 for viewer on ${adminRoute}`);
     }
+    const viewerEditDest = await fetch(`${base}/api/destinations/${destData.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: viewerCookie },
+      body: JSON.stringify({ name: 'Hacked', type: 'ftp', config: { host: 'evil.com', user: 'a', password: 'b' } }),
+    });
+    assert.equal(viewerEditDest.status, 403);
 
     // 10. WebSocket checks: expired session rejected, dashboard cannot forge agent:job_status, cross-agent poisoning blocked
     await new Promise((resolve, reject) => {

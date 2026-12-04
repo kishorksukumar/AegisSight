@@ -301,6 +301,80 @@ function getRedactedDestinations() {
   });
 }
 
+function resolveDestinationSecret(providedValue, existingEncryptedJson, fieldName) {
+  const isMaskedOrEmpty =
+    providedValue === undefined ||
+    providedValue === null ||
+    providedValue === '' ||
+    providedValue === '********';
+
+  if (isMaskedOrEmpty && existingEncryptedJson) {
+    try {
+      const decrypted = decrypt(existingEncryptedJson);
+      if (decrypted) {
+        const prev = JSON.parse(decrypted);
+        if (typeof prev[fieldName] === 'string' && prev[fieldName]) {
+          return prev[fieldName];
+        }
+      }
+    } catch (_) {}
+  }
+
+  return typeof providedValue === 'string' ? providedValue : '';
+}
+
+function normalizeDestinationConfig(type, config, existingEncryptedJson = null) {
+  if (typeof type !== 'string' || !ALLOWED_DEST_TYPES.has(type)) {
+    throw new Error('Destination type must be s3, ftp, sftp, or scp');
+  }
+  if (!isPlainObject(config)) {
+    throw new Error('Destination config must be a JSON object');
+  }
+
+  if (type === 's3') {
+    const endpoint = typeof config.endpoint === 'string' && config.endpoint.trim()
+      ? validateS3EndpointSyntax(config.endpoint)
+      : '';
+    const region = typeof config.region === 'string' ? config.region.trim() : '';
+    const bucket = typeof config.bucket === 'string' ? config.bucket.trim() : '';
+    const accessKeyId = typeof config.accessKeyId === 'string' ? config.accessKeyId.trim() : '';
+    const secretAccessKey = resolveDestinationSecret(config.secretAccessKey, existingEncryptedJson, 'secretAccessKey');
+
+    if (
+      !/^[a-z0-9-]+$/.test(region) ||
+      !bucket ||
+      !accessKeyId ||
+      !secretAccessKey.trim()
+    ) {
+      throw new Error('Invalid S3 region, bucket, or credentials.');
+    }
+    return { endpoint, bucket, region, accessKeyId, secretAccessKey };
+  }
+
+  const host = typeof config.host === 'string' ? config.host.trim() : '';
+  const user = typeof config.user === 'string' ? config.user.trim() : '';
+  const password = resolveDestinationSecret(config.password, existingEncryptedJson, 'password');
+
+  if (
+    !/^[a-zA-Z0-9.-]{1,253}$/.test(host) ||
+    !user ||
+    !password
+  ) {
+    throw new Error('Valid host, username, and password are required.');
+  }
+
+  if (type === 'sftp' || type === 'scp') {
+    const portNum = Number(config.port || 22);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error('Port must be between 1 and 65535.');
+    }
+    const hostFingerprint = typeof config.hostFingerprint === 'string' ? config.hostFingerprint.trim() : '';
+    return { host, port: String(portNum), user, password, hostFingerprint };
+  }
+
+  return { host, user, password };
+}
+
 function isOriginAllowed(origin, requestHost) {
   if (!origin) return true; // Non-browser clients (agents, CLI)
   let parsed;
@@ -895,7 +969,7 @@ async function createSnapshot(label) {
 
 app.get('/api/update/status', requireAdmin, async (req, res) => {
   try {
-    const currentVersion = getSetting('app_version') || '0.7.2';
+    const currentVersion = getSetting('app_version') || '0.7.3';
     const currentCommit = getCurrentGitCommit();
     let latestRelease = null;
     let updateAvailable = false;
@@ -1453,38 +1527,12 @@ app.post('/api/destinations', strictLimiter, requireAdmin, (req, res) => {
   if (typeof name !== 'string' || !name.trim() || name.trim().length > 64) {
     return res.status(400).json({ error: 'Destination name must be 1-64 characters' });
   }
-  if (typeof type !== 'string' || !ALLOWED_DEST_TYPES.has(type)) {
-    return res.status(400).json({ error: 'Destination type must be s3, ftp, sftp, or scp' });
-  }
-  if (!isPlainObject(config)) {
-    return res.status(400).json({ error: 'Destination config must be a JSON object' });
-  }
 
-  const sanitizedConfig = { ...config };
-  if (type === 's3') {
-    if (sanitizedConfig.endpoint) {
-      try {
-        sanitizedConfig.endpoint = validateS3EndpointSyntax(sanitizedConfig.endpoint);
-      } catch (err) {
-        return res.status(400).json({ error: err.message });
-      }
-    }
-    if (
-      typeof sanitizedConfig.region !== 'string' || !/^[a-z0-9-]+$/.test(sanitizedConfig.region) ||
-      typeof sanitizedConfig.bucket !== 'string' || !sanitizedConfig.bucket.trim() ||
-      typeof sanitizedConfig.accessKeyId !== 'string' || !sanitizedConfig.accessKeyId.trim() ||
-      typeof sanitizedConfig.secretAccessKey !== 'string' || !sanitizedConfig.secretAccessKey.trim()
-    ) {
-      return res.status(400).json({ error: 'Invalid S3 region, bucket, or credentials.' });
-    }
-  } else {
-    if (
-      typeof sanitizedConfig.host !== 'string' || !/^[a-zA-Z0-9.-]{1,253}$/.test(sanitizedConfig.host) ||
-      typeof sanitizedConfig.user !== 'string' || !sanitizedConfig.user.trim() ||
-      typeof sanitizedConfig.password !== 'string' || !sanitizedConfig.password
-    ) {
-      return res.status(400).json({ error: 'Valid host, username, and password are required.' });
-    }
+  let sanitizedConfig;
+  try {
+    sanitizedConfig = normalizeDestinationConfig(type, config);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
   }
 
   const destId = typeof id === 'string' && /^dest_[a-zA-Z0-9_-]{1,64}$/.test(id) ? id : `dest_${crypto.randomUUID()}`;
@@ -1494,6 +1542,45 @@ app.post('/api/destinations', strictLimiter, requireAdmin, (req, res) => {
     res.status(201).json({ success: true, id: destId });
   } catch (err) {
     res.status(400).json({ error: 'Destination ID already exists or invalid data' });
+  }
+});
+
+app.put('/api/destinations/:id', strictLimiter, requireAdmin, (req, res) => {
+  const { id } = req.params;
+  const { name, type, config } = req.body || {};
+  if (typeof name !== 'string' || !name.trim() || name.trim().length > 64) {
+    return res.status(400).json({ error: 'Destination name must be 1-64 characters' });
+  }
+
+  const existing = db.prepare('SELECT id, type, config FROM destinations WHERE id = ?').get(id);
+  if (!existing) {
+    return res.status(404).json({ error: 'Destination not found' });
+  }
+
+  let sanitizedConfig;
+  try {
+    sanitizedConfig = normalizeDestinationConfig(
+      type,
+      config,
+      existing.type === type ? existing.config : null
+    );
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+
+  try {
+    db.prepare('UPDATE destinations SET name = ?, type = ?, config = ? WHERE id = ?')
+      .run(name.trim(), type, encrypt(JSON.stringify(sanitizedConfig)), id);
+
+    const linkedAgents = db.prepare('SELECT DISTINCT agent_id FROM backup_jobs WHERE destination_id = ?').all(id);
+    for (const row of linkedAgents) {
+      io.to(`agent_${row.agent_id}`).emit('agent:reload_jobs');
+    }
+
+    res.json({ success: true, id });
+  } catch (err) {
+    console.error('Error updating destination:', err);
+    res.status(500).json({ error: 'Failed to update destination.' });
   }
 });
 
@@ -1513,34 +1600,37 @@ app.delete('/api/destinations/:id', strictLimiter, requireAdmin, (req, res) => {
 });
 
 app.post('/api/destinations/verify', strictLimiter, requireAdmin, async (req, res) => {
-  const { type, config } = req.body || {};
-  if (typeof type !== 'string' || !ALLOWED_DEST_TYPES.has(type) || !isPlainObject(config)) {
-    return res.status(400).json({ success: false, error: 'Valid destination type and config object are required.' });
+  const { id, type, config } = req.body || {};
+  const existing = typeof id === 'string' && id
+    ? db.prepare('SELECT type, config FROM destinations WHERE id = ?').get(id)
+    : null;
+
+  let normalized;
+  try {
+    normalized = normalizeDestinationConfig(
+      type,
+      config,
+      existing && existing.type === type ? existing.config : null
+    );
+  } catch (err) {
+    return res.status(400).json({ success: false, error: err.message });
   }
 
   if (type === 's3') {
-    if (
-      typeof config.region !== 'string' || !/^[a-z0-9-]+$/.test(config.region) ||
-      typeof config.bucket !== 'string' || !config.bucket.trim() ||
-      typeof config.accessKeyId !== 'string' || !config.accessKeyId.trim() ||
-      typeof config.secretAccessKey !== 'string' || !config.secretAccessKey.trim()
-    ) {
-      return res.status(400).json({ success: false, error: 'Invalid S3 region, bucket, or credentials.' });
-    }
     try {
       const s3Opts = {
-        region: config.region,
+        region: normalized.region,
         credentials: {
-          accessKeyId: config.accessKeyId,
-          secretAccessKey: config.secretAccessKey,
+          accessKeyId: normalized.accessKeyId,
+          secretAccessKey: normalized.secretAccessKey,
         },
       };
-      if (config.endpoint && typeof config.endpoint === 'string' && config.endpoint.trim()) {
-        s3Opts.endpoint = await assertSafeS3EndpointAsync(config.endpoint);
+      if (normalized.endpoint) {
+        s3Opts.endpoint = await assertSafeS3EndpointAsync(normalized.endpoint);
         s3Opts.forcePathStyle = true;
       }
       const client = new S3Client(s3Opts);
-      await client.send(new HeadBucketCommand({ Bucket: config.bucket }));
+      await client.send(new HeadBucketCommand({ Bucket: normalized.bucket }));
       return res.json({ success: true });
     } catch (err) {
       console.error('[S3 Verify Error]', err.message);
@@ -1553,20 +1643,6 @@ app.post('/api/destinations/verify', strictLimiter, requireAdmin, async (req, re
     }
   }
 
-  // Validate required FTP/SFTP/SCP fields
-  if (
-    typeof config.host !== 'string' || !/^[a-zA-Z0-9.-]{1,253}$/.test(config.host) ||
-    typeof config.user !== 'string' || !config.user.trim() ||
-    typeof config.password !== 'string' || !config.password
-  ) {
-    return res.status(400).json({ success: false, error: 'Valid host, username, and password are required.' });
-  }
-  if (type === 'sftp' || type === 'scp') {
-    const portNum = Number(config.port || 22);
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      return res.status(400).json({ success: false, error: 'Port must be between 1 and 65535.' });
-    }
-  }
   return res.json({ success: true });
 });
 
@@ -1581,7 +1657,7 @@ app.get('/api/install.sh', strictLimiter, (req, res) => {
 
   const installScript = `#!/bin/bash
 set -euo pipefail
-# AegisSight Agent Install Script v0.7.2
+# AegisSight Agent Install Script v0.7.3
 if [ -z "\${AGENT_ID:-}" ] || [ -z "\${AGENT_TOKEN:-}" ]; then
   echo "Error: AGENT_ID and AGENT_TOKEN must be set as environment variables."
   exit 1
