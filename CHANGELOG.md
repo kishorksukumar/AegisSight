@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.1] - 2026-12-04
+
+### Fixed
+- **CI Test Runner Glob for Node 22**: Updated `test` scripts in `master-app/backend/package.json` and `agent-app/package.json` from `node --test test/` to `node --test test/*.test.js` so `npm test` discovers and executes test files cleanly on Node.js 22 GitHub Actions runners as well as Node.js 20.
+- **Version Alignment**: Bumped application version metadata to `v0.7.1`.
+
 ## [0.7.0] - 2026-12-04
 
 ### Security & Hardening

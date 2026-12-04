@@ -893,7 +893,7 @@ async function createSnapshot(label) {
 
 app.get('/api/update/status', requireAdmin, async (req, res) => {
   try {
-    const currentVersion = getSetting('app_version') || '0.7.0';
+    const currentVersion = getSetting('app_version') || '0.7.1';
     const currentCommit = getCurrentGitCommit();
     let latestRelease = null;
     let updateAvailable = false;
@@ -1579,7 +1579,7 @@ app.get('/api/install.sh', strictLimiter, (req, res) => {
 
   const installScript = `#!/bin/bash
 set -euo pipefail
-# AegisSight Agent Install Script v0.7.0
+# AegisSight Agent Install Script v0.7.1
 if [ -z "\${AGENT_ID:-}" ] || [ -z "\${AGENT_TOKEN:-}" ]; then
   echo "Error: AGENT_ID and AGENT_TOKEN must be set as environment variables."
   exit 1

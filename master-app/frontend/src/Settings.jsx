@@ -417,7 +417,7 @@ export default function Settings() {
               App Version
             </Typography>
             <Typography variant="subtitle1" sx={{ fontWeight: 700, color: 'primary.main', mt: 0.5 }}>
-              v{settings.app_version || '0.7.0'}
+              v{settings.app_version || '0.7.1'}
             </Typography>
           </Grid>
           <Grid size={{ xs: 6, sm: 4 }}>
@@ -601,7 +601,7 @@ export default function Settings() {
             <Paper sx={{ p: 1.75, textAlign: 'center', border: `1px solid ${theme.palette.divider}`, borderRadius: 2 }}>
               <Typography variant="caption" color="text.secondary" display="block">Local Version</Typography>
               <Typography variant="h6" sx={{ fontWeight: 700, color: 'primary.main' }}>
-                v{updateStatus?.currentVersion || settings.app_version || '0.7.0'}
+                v{updateStatus?.currentVersion || settings.app_version || '0.7.1'}
               </Typography>
               {updateStatus?.currentCommit && (
                 <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "'JetBrains Mono', monospace" }}>
