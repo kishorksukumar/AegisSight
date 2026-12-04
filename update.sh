@@ -69,6 +69,13 @@ fi
 echo ""
 echo -e "${YELLOW}Step 2: Pulling latest code from GitHub...${NC}"
 
+NGINX_SSL_BACKUP=""
+if [ -f "nginx/conf.d/default.conf" ] && ! git diff --quiet -- nginx/conf.d/default.conf 2>/dev/null; then
+  NGINX_SSL_BACKUP=$(mktemp)
+  cp nginx/conf.d/default.conf "$NGINX_SSL_BACKUP"
+  git checkout -- nginx/conf.d/default.conf
+fi
+
 if [ -n "$TARGET_VERSION" ]; then
   git fetch --tags
   git checkout "tags/${TARGET_VERSION}" -b "release-${TARGET_VERSION}" 2>/dev/null || git checkout "tags/${TARGET_VERSION}"
@@ -77,6 +84,23 @@ else
   git pull origin main
   NEW_VERSION=$(grep '"version"' master-app/backend/package.json | head -1 | sed 's/.*"\(.*\)".*/\1/')
   echo -e "${GREEN}✓ Pulled latest: v${NEW_VERSION}${NC}"
+fi
+
+if [ -n "$NGINX_SSL_BACKUP" ] && [ -f "$NGINX_SSL_BACKUP" ]; then
+  if grep -q "ssl_certificate" "$NGINX_SSL_BACKUP"; then
+    CERT_DOMAIN=$(sed -n 's|.*/etc/letsencrypt/live/\([^/]*\)/.*|\1|p' "$NGINX_SSL_BACKUP" | head -1)
+    if [ -z "$CERT_DOMAIN" ] && [ -f ".env" ]; then
+      CERT_DOMAIN=$(grep '^DOMAIN=' .env | head -1 | cut -d= -f2 | tr -d '[:space:]')
+    fi
+    if [ -n "$CERT_DOMAIN" ] && [ -f "nginx/nginx.conf" ]; then
+      sed "s|\${DOMAIN}|${CERT_DOMAIN}|g" nginx/nginx.conf > nginx/conf.d/default.conf
+      echo -e "${GREEN}✓ Preserved SSL nginx configuration for ${CERT_DOMAIN}${NC}"
+    else
+      cp "$NGINX_SSL_BACKUP" nginx/conf.d/default.conf
+      echo -e "${YELLOW}⚠ Restored previous SSL nginx configuration backup${NC}"
+    fi
+  fi
+  rm -f "$NGINX_SSL_BACKUP"
 fi
 
 # ── Step 3: Check for .env changes ───────────────────────────────────────────

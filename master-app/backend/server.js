@@ -346,6 +346,8 @@ app.use(express.json({ limit: '100kb' }));
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: corsOptionsDelegate,
+  pingInterval: 20000,
+  pingTimeout: 20000,
   allowRequest: (req, cb) => {
     cb(null, isOriginAllowed(req.headers.origin, req.headers.host));
   },
@@ -893,7 +895,7 @@ async function createSnapshot(label) {
 
 app.get('/api/update/status', requireAdmin, async (req, res) => {
   try {
-    const currentVersion = getSetting('app_version') || '0.7.1';
+    const currentVersion = getSetting('app_version') || '0.7.2';
     const currentCommit = getCurrentGitCommit();
     let latestRelease = null;
     let updateAvailable = false;
@@ -1579,7 +1581,7 @@ app.get('/api/install.sh', strictLimiter, (req, res) => {
 
   const installScript = `#!/bin/bash
 set -euo pipefail
-# AegisSight Agent Install Script v0.7.1
+# AegisSight Agent Install Script v0.7.2
 if [ -z "\${AGENT_ID:-}" ] || [ -z "\${AGENT_TOKEN:-}" ]; then
   echo "Error: AGENT_ID and AGENT_TOKEN must be set as environment variables."
   exit 1
@@ -1700,6 +1702,35 @@ function logAgentStatus(agentId, status) {
   }
 }
 
+const parsedGraceMs = Number.parseInt(process.env.OFFLINE_GRACE_MS ?? '', 10);
+const OFFLINE_GRACE_MS = Number.isFinite(parsedGraceMs) && parsedGraceMs >= 0 ? parsedGraceMs : 25000;
+const pendingOfflineTimers = new Map();
+
+function clearPendingOffline(agentId) {
+  const timer = pendingOfflineTimers.get(agentId);
+  if (timer) {
+    clearTimeout(timer);
+    pendingOfflineTimers.delete(agentId);
+  }
+}
+
+function markAgentOffline(agentId, logMessage, notifySubject, notifyBody) {
+  clearPendingOffline(agentId);
+  const current = db.prepare('SELECT status FROM agents WHERE id = ?').get(agentId);
+  if (!current || current.status !== 'online') {
+    return false;
+  }
+  recordDowntimeEvent(agentId, 'offline');
+  db.prepare("UPDATE agents SET status = 'offline' WHERE id = ?").run(agentId);
+  logAgentStatus(agentId, 'offline');
+  if (logMessage) {
+    console.log(logMessage);
+  }
+  io.emit('dashboard:agents_updated');
+  sendNotification(notifySubject, notifyBody);
+  return true;
+}
+
 function recordDowntimeEvent(agentId, newStatus) {
   try {
     const current = db.prepare('SELECT status FROM agents WHERE id = ?').get(agentId);
@@ -1795,6 +1826,7 @@ io.on('connection', (socket) => {
 
   if (socket.isAgent && socket.agentId) {
     socket.join(`agent_${socket.agentId}`);
+    clearPendingOffline(socket.agentId);
   }
 
   socket.on('agent:register', (data) => {
@@ -1819,6 +1851,7 @@ io.on('connection', (socket) => {
     `);
 
     try {
+      clearPendingOffline(payload.id);
       recordDowntimeEvent(payload.id, 'online');
       stmt.run(payload);
       logAgentStatus(payload.id, 'online');
@@ -1840,6 +1873,7 @@ io.on('connection', (socket) => {
     };
 
     try {
+      clearPendingOffline(payload.id);
       const current = db.prepare('SELECT status, hostname FROM agents WHERE id = ?').get(payload.id);
       if (current && current.status !== 'online') {
         recordDowntimeEvent(payload.id, 'online');
@@ -1992,21 +2026,36 @@ io.on('connection', (socket) => {
   socket.on('disconnect', () => {
     console.log('Client disconnected:', socket.id);
     if (socket.isAgent && socket.agentId) {
-      try {
-        recordDowntimeEvent(socket.agentId, 'offline');
-        db.prepare("UPDATE agents SET status = 'offline' WHERE id = ?").run(socket.agentId);
-        logAgentStatus(socket.agentId, 'offline');
-        io.emit('dashboard:agents_updated');
-
-        const agent = db.prepare('SELECT hostname FROM agents WHERE id = ?').get(socket.agentId);
-        const hostname = agent ? agent.hostname : socket.agentId;
-        sendNotification(
-          `Agent Server Offline: ${hostname}`,
-          `The server connection for agent "${hostname}" (${socket.agentId}) was lost.`
-        );
-      } catch (err) {
-        console.error('Error marking agent offline:', err);
+      const agentId = socket.agentId;
+      const activeRoom = io.sockets.adapter.rooms.get(`agent_${agentId}`);
+      if (activeRoom && activeRoom.size > 0) {
+        clearPendingOffline(agentId);
+        return;
       }
+
+      clearPendingOffline(agentId);
+      const timer = setTimeout(() => {
+        if (pendingOfflineTimers.get(agentId) !== timer) return;
+        pendingOfflineTimers.delete(agentId);
+
+        const currentRoom = io.sockets.adapter.rooms.get(`agent_${agentId}`);
+        if (currentRoom && currentRoom.size > 0) return;
+
+        try {
+          const agent = db.prepare('SELECT hostname FROM agents WHERE id = ?').get(agentId);
+          const hostname = agent ? agent.hostname : agentId;
+          markAgentOffline(
+            agentId,
+            `Agent ${hostname} (${agentId}) remained offline after ${OFFLINE_GRACE_MS}ms grace period, marking offline.`,
+            `Agent Server Offline: ${hostname}`,
+            `The server connection for agent "${hostname}" (${agentId}) was lost.`
+          );
+        } catch (err) {
+          console.error('Error marking agent offline:', err);
+        }
+      }, OFFLINE_GRACE_MS);
+      timer.unref();
+      pendingOfflineTimers.set(agentId, timer);
     }
   });
 });
@@ -2016,23 +2065,16 @@ setInterval(() => {
   try {
     const staleAgents = db.prepare(`
       SELECT id, hostname FROM agents
-      WHERE status = 'online' AND last_seen < datetime('now', '-30 seconds')
+      WHERE status = 'online' AND last_seen < datetime('now', '-45 seconds')
     `).all();
 
     for (const agent of staleAgents) {
-      recordDowntimeEvent(agent.id, 'offline');
-      db.prepare("UPDATE agents SET status = 'offline' WHERE id = ?").run(agent.id);
-      logAgentStatus(agent.id, 'offline');
-      console.log(`Agent ${agent.hostname} (${agent.id}) went stale, marking offline.`);
-
-      sendNotification(
+      markAgentOffline(
+        agent.id,
+        `Agent ${agent.hostname} (${agent.id}) went stale, marking offline.`,
         `Agent Server Offline (Timeout): ${agent.hostname}`,
-        `Agent "${agent.hostname}" (${agent.id}) has stopped responding. No heartbeats received in over 30 seconds.`
+        `Agent "${agent.hostname}" (${agent.id}) has stopped responding. No heartbeats received in over 45 seconds.`
       );
-    }
-
-    if (staleAgents.length > 0) {
-      io.emit('dashboard:agents_updated');
     }
   } catch (err) {
     console.error('Error checking stale agents:', err);

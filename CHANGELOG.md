@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.7.2] - 2026-12-04
+
+### Fixed
+- **Downtime False-Positive Prevention**: Added a configurable `25s` disconnect grace period (`OFFLINE_GRACE_MS`), active Socket.IO room checks for overlapping connections, `45s` stale heartbeat cutoff, and tuned Socket.IO keepalive pings (`pingInterval: 20000`, `pingTimeout: 20000`) so transient `1s–9s` Cloudflare / NAT / WebSocket reconnects no longer log spurious downtime incidents or offline email alerts.
+- **Nginx WebSocket Timeout Hardening**: Added explicit `proxy_read_timeout 3600s`, `proxy_send_timeout 3600s`, and `proxy_buffering off` across `/socket.io/` location blocks in `nginx/nginx.conf`, `nginx/nginx-no-ssl.conf`, and `nginx/conf.d/default.conf` to prevent Nginx's default 60s timeout from dropping idle agent sockets.
+- **Seamless SSL-Preserving Updates**: Updated `update.sh` to automatically preserve custom SSL Nginx configs across `git checkout` / `git pull` and re-apply the active domain onto updated Nginx templates, and ignored `certbot/` in `.gitignore`.
+
+### Testing
+- **Downtime Grace Regression Tests**: Added integration test coverage verifying overlapping socket disconnects and brief reconnects within the grace window produce zero downtime events, while sustained outages record and resolve single incidents accurately.
+
 ## [0.7.1] - 2026-12-04
 
 ### Fixed

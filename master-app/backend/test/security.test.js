@@ -67,7 +67,7 @@ test('crypto-util AES-256-GCM encryption, decryption, legacy compat, and tamper 
   }
 });
 
-test('backend HTTP, credential encryption, SSRF protection, and WebSocket controls', async () => {
+async function startTestBackend(extraEnv = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-sec-test-'));
   const testBackend = path.join(tmpDir, 'master-app/backend');
   const testAgentApp = path.join(tmpDir, 'agent-app');
@@ -93,30 +93,43 @@ test('backend HTTP, credential encryption, SSRF protection, and WebSocket contro
       ADMIN_PASSWORD: 'AdminPassword123!',
       DOMAIN: 'aegis.example.com',
       ENCRYPTION_KEY: encKey,
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  try {
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('Server startup timeout')), 10000);
-      let errLogs = '';
-      child.stdout.on('data', (chunk) => {
-        if (chunk.toString().includes(`running on port ${port}`)) {
-          clearTimeout(timeout);
-          resolve();
-        }
-      });
-      child.stderr.on('data', (chunk) => {
-        errLogs += chunk.toString();
-      });
-      child.on('exit', (code) => {
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('Server startup timeout')), 10000);
+    let errLogs = '';
+    child.stdout.on('data', (chunk) => {
+      if (chunk.toString().includes(`running on port ${port}`)) {
         clearTimeout(timeout);
-        reject(new Error(`Server exited early with code ${code}: ${errLogs}`));
-      });
+        resolve();
+      }
     });
+    child.stderr.on('data', (chunk) => {
+      errLogs += chunk.toString();
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timeout);
+      reject(new Error(`Server exited early with code ${code}: ${errLogs}`));
+    });
+  });
 
-    const base = `http://127.0.0.1:${port}`;
+  return {
+    base: `http://127.0.0.1:${port}`,
+    testBackend,
+    cleanup: () => {
+      child.kill('SIGTERM');
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('backend HTTP, credential encryption, SSRF protection, and WebSocket controls', async () => {
+  const { base, testBackend, cleanup } = await startTestBackend();
+
+  try {
 
     // 1. Malformed login input rejected cleanly without stack trace
     let res = await fetch(`${base}/api/login`, {
@@ -434,7 +447,86 @@ test('backend HTTP, credential encryption, SSRF protection, and WebSocket contro
     agentBSock.close();
     testDb.close();
   } finally {
-    child.kill('SIGTERM');
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
+test('downtime grace period ignores brief reconnects and records sustained outages', async () => {
+  const { base, testBackend, cleanup } = await startTestBackend({ OFFLINE_GRACE_MS: '1200' });
+
+  try {
+    const loginRes = await fetch(`${base}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const sessionCookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+    const createRes = await fetch(`${base}/api/agents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ id: 'agent-flap' }),
+    });
+    const agentData = await createRes.json();
+    assert.equal(createRes.status, 201);
+
+    const testDb = new Database(path.join(testBackend, 'data/aegissight.sqlite'));
+    const connectAgent = async () => {
+      const sock = io(base, {
+        auth: { token: agentData.token, agent_id: 'agent-flap' },
+        reconnection: false,
+      });
+      await new Promise((resolve, reject) => {
+        sock.once('connect', resolve);
+        sock.once('connect_error', reject);
+      });
+      sock.emit('agent:register', {
+        id: 'agent-flap',
+        hostname: 'flap-host',
+        ip_address: '10.0.0.5',
+        platform: 'linux',
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      return sock;
+    };
+
+    // 1. Overlapping sibling socket disconnect must not start downtime
+    const sock1 = await connectAgent();
+    const sock2 = await connectAgent();
+    sock1.close();
+    await new Promise((r) => setTimeout(r, 1400));
+
+    assert.equal(testDb.prepare("SELECT status FROM agents WHERE id = 'agent-flap'").get().status, 'online');
+    assert.equal(testDb.prepare("SELECT COUNT(*) AS c FROM agent_downtime_events WHERE agent_id = 'agent-flap'").get().c, 0);
+
+    // 2. Disconnect + reconnect within grace window must produce 0 downtime events
+    sock2.close();
+    await new Promise((r) => setTimeout(r, 300));
+    const sock3 = await connectAgent();
+    await new Promise((r) => setTimeout(r, 1200));
+
+    assert.equal(testDb.prepare("SELECT status FROM agents WHERE id = 'agent-flap'").get().status, 'online');
+    assert.equal(testDb.prepare("SELECT COUNT(*) AS c FROM agent_downtime_events WHERE agent_id = 'agent-flap'").get().c, 0);
+
+    // 3. Sustained disconnect beyond grace window records 1 outage, closed upon recovery
+    sock3.close();
+    await new Promise((r) => setTimeout(r, 1600));
+
+    assert.equal(testDb.prepare("SELECT status FROM agents WHERE id = 'agent-flap'").get().status, 'offline');
+    const outageRows = testDb.prepare("SELECT * FROM agent_downtime_events WHERE agent_id = 'agent-flap'").all();
+    assert.equal(outageRows.length, 1);
+    assert.equal(outageRows[0].end_time, null);
+
+    const sock4 = await connectAgent();
+    assert.equal(testDb.prepare("SELECT status FROM agents WHERE id = 'agent-flap'").get().status, 'online');
+    const recoveredRows = testDb.prepare("SELECT * FROM agent_downtime_events WHERE agent_id = 'agent-flap'").all();
+    assert.equal(recoveredRows.length, 1);
+    assert.ok(recoveredRows[0].end_time !== null);
+
+    sock4.close();
+    testDb.close();
+  } finally {
+    cleanup();
   }
 });
