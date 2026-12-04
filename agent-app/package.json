@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test test/"
   },
   "keywords": [],
   "author": "",
@@ -12,15 +12,15 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1029.0",
     "@aws-sdk/lib-storage": "^3.1029.0",
-    "archiver": "^7.0.1",
-    "axios": "^1.15.0",
-    "basic-ftp": "^5.3.0",
+    "axios": "^1.20.0",
+    "basic-ftp": "^6.2.4",
     "dotenv": "^17.4.1",
     "node-cron": "^4.2.1",
     "socket.io-client": "^4.8.3",
     "ssh2-sftp-client": "^12.1.1"
   },
   "overrides": {
-    "fast-xml-parser": "^5.7.0"
+    "fast-xml-parser": ">=5.12.1",
+    "ws": ">=8.22.3"
   }
 }

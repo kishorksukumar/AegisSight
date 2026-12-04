@@ -1,4 +1,14 @@
 node_modules
-*.sqlite
+**/node_modules
+.git
 .env
+**/.env
+*.sqlite
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+data/
+**/data/
+dist
+**/dist
 aegissight-backups

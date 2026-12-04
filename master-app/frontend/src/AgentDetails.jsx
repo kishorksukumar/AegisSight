@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { apiFetch } from './api';
 import { io } from 'socket.io-client';
@@ -7,7 +7,8 @@ import {
   Box, Grid, Card, CardContent, Typography, Button, Paper,
   Table, TableBody, TableCell, TableContainer, TableHead, TableRow,
   Chip, LinearProgress, Dialog, DialogTitle, DialogContent, DialogActions,
-  TextField, Alert, CircularProgress, useTheme, Tooltip, MenuItem, FormControl, InputLabel, Select, IconButton
+  TextField, Alert, CircularProgress, useTheme, useMediaQuery, Tooltip,
+  MenuItem, FormControl, InputLabel, Select, IconButton, Stack, Divider, Snackbar
 } from '@mui/material';
 import {
   ArrowBack as ArrowBackIcon,
@@ -28,14 +29,14 @@ import {
   Storage as StorageIcon
 } from '@mui/icons-material';
 
-const API_URL = "/api";
+const API_URL = '/api';
 
 function formatUptime(seconds) {
   if (!seconds) return 'N/A';
   const d = Math.floor(seconds / (3600 * 24));
-  const h = Math.floor(seconds % (3600 * 24) / 3600);
-  const m = Math.floor(seconds % 3600 / 60);
-  return `${d > 0 ? d + 'd ' : ''}${h}h ${m}m`;
+  const h = Math.floor((seconds % (3600 * 24)) / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  return `${d > 0 ? `${d}d ` : ''}${h}h ${m}m`;
 }
 
 function MetricGauge({ label, value, unit, color = 'primary.main', icon }) {
@@ -45,42 +46,51 @@ function MetricGauge({ label, value, unit, color = 'primary.main', icon }) {
 
   return (
     <Card sx={{ height: '100%' }}>
-      <CardContent sx={{ p: 2.5 }}>
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, color: 'text.secondary', mb: 1.5 }}>
+      <CardContent sx={{ p: 2, '&:last-child': { pb: 2 } }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, color: 'text.secondary', mb: 1 }}>
           {icon}
-          <Typography variant="caption" sx={{ fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+          <Typography variant="caption" sx={{ fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
             {label}
           </Typography>
         </Box>
-        <Typography variant="h4" sx={{ fontWeight: 700, mb: 1.5, color: theme.palette.mode === 'dark' ? '#fff' : 'text.primary' }}>
+        <Typography variant="h5" sx={{ fontWeight: 800, mb: isPercentage ? 1 : 0 }}>
           {value !== null && value !== undefined ? `${value}${unit}` : 'N/A'}
         </Typography>
         {isPercentage && (
-          <Box sx={{ width: '100%' }}>
-            <LinearProgress
-              variant="determinate"
-              value={Math.min(pct, 100)}
-              sx={{
-                height: 6,
-                borderRadius: 3,
-                bgcolor: theme.palette.mode === 'dark' ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.05)',
-                '& .MuiLinearProgress-bar': {
-                  bgcolor: pct > 85 ? 'error.main' : pct > 65 ? 'warning.main' : color,
-                }
-              }}
-            />
-          </Box>
+          <LinearProgress
+            variant="determinate"
+            value={Math.min(pct, 100)}
+            sx={{
+              height: 5,
+              borderRadius: 3,
+              bgcolor: theme.palette.mode === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.06)',
+              '& .MuiLinearProgress-bar': {
+                bgcolor: pct > 85 ? 'error.main' : pct > 65 ? 'warning.main' : color,
+              },
+            }}
+          />
         )}
       </CardContent>
     </Card>
   );
 }
 
+function StatusChip({ status }) {
+  const safe = String(status || 'unknown');
+  let color = 'default';
+  if (safe === 'online' || safe === 'success' || safe === 'active') color = 'success';
+  if (safe === 'offline' || safe === 'failed' || safe === 'paused') color = 'error';
+  if (safe === 'running' || safe === 'starting') color = 'primary';
+  return <Chip label={safe.toUpperCase()} color={color} size="small" variant="outlined" />;
+}
+
 export default function AgentDetails() {
   const { id } = useParams();
   const navigate = useNavigate();
   const theme = useTheme();
-  
+  const isMobile = useMediaQuery(theme.breakpoints.down('md'));
+  const fullScreenDialog = useMediaQuery(theme.breakpoints.down('sm'));
+
   const [agent, setAgent] = useState(null);
   const [history, setHistory] = useState([]);
   const [jobs, setJobs] = useState([]);
@@ -88,15 +98,13 @@ export default function AgentDetails() {
   const [statusHistory, setStatusHistory] = useState([]);
   const [loading, setLoading] = useState(true);
   const [serverTime, setServerTime] = useState(null);
-  
-  // Rename states
+  const [toast, setToast] = useState({ open: false, message: '', severity: 'success' });
+
   const [renameOpen, setRenameOpen] = useState(false);
   const [newName, setNewName] = useState('');
-
-  // Delete states
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteJobTarget, setDeleteJobTarget] = useState(null);
 
-  // Job creation states
   const [jobOpen, setJobOpen] = useState(false);
   const [jobForm, setJobForm] = useState({
     id: '',
@@ -110,15 +118,14 @@ export default function AgentDetails() {
     start_time: '02:00',
     weekly_day: '1',
     monthly_day: '1',
-    retention_days: '0'
+    retention_days: '0',
   });
-
   const [dbConfig, setDbConfig] = useState({
     host: 'localhost',
     port: '',
     user: 'root',
     password: '',
-    database: ''
+    database: '',
   });
 
   const [restoreModal, setRestoreModal] = useState(null);
@@ -129,43 +136,17 @@ export default function AgentDetails() {
     db_port: '',
     db_user: 'root',
     db_password: '',
-    db_database: ''
+    db_database: '',
   });
   const [activeRestores, setActiveRestores] = useState({});
   const socketRef = useRef(null);
+  const fetchTimeoutRef = useRef(null);
 
-  useEffect(() => {
-    fetchAll();
-    const socket = io({ withCredentials: true });
-    socketRef.current = socket;
-    
-    let fetchTimeout;
-    const throttledFetch = (callback) => {
-      if (fetchTimeout) return;
-      callback();
-      fetchTimeout = setTimeout(() => {
-        fetchTimeout = null;
-      }, 2000);
-    };
+  const showToast = (message, severity = 'success') => {
+    setToast({ open: true, message, severity });
+  };
 
-    socket.on('dashboard:agents_updated', () => {
-      throttledFetch(() => fetchAll(true));
-    });
-    socket.on('dashboard:history_updated', () => {
-      throttledFetch(() => fetchAll(true));
-    });
-    socket.on('dashboard:restore_status', (data) => {
-      setActiveRestores(prev => ({ ...prev, [data.restore_id]: data }));
-    });
-    
-    return () => { 
-      socket.disconnect(); 
-      socketRef.current = null; 
-      if (fetchTimeout) clearTimeout(fetchTimeout);
-    };
-  }, [id]);
-
-  const fetchAll = async (silent = false) => {
+  const fetchAll = useCallback(async (silent = false) => {
     try {
       if (!silent) setLoading(true);
       const res = await apiFetch(`${API_URL}/agents/${id}/summary`);
@@ -184,72 +165,49 @@ export default function AgentDetails() {
         if (Array.isArray(data.destinations)) {
           setDestinations(data.destinations);
           if (data.destinations.length > 0) {
-            setJobForm(f => ({ ...f, destination_id: data.destinations[0].id }));
+            setJobForm((f) => (f.destination_id ? f : { ...f, destination_id: data.destinations[0].id }));
           }
         }
       }
-    } catch(e) {
-      console.error(e);
+    } catch (e) {
+      console.error('Failed to fetch agent summary:', e);
     } finally {
       if (!silent) setLoading(false);
     }
-  };
+  }, [id]);
 
-  const fetchAgent = async () => {
-    try {
-      const res = await apiFetch(`${API_URL}/agents/${id}`);
-      if (res.ok) {
-        const data = await res.json();
-        setAgent(data);
-        setNewName(data.name || '');
-      }
-    } catch (e) {}
-  };
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) fetchAll();
+    });
+    const socket = io({ withCredentials: true });
+    socketRef.current = socket;
 
-  const fetchHistory = async () => {
-    try {
-      const res = await apiFetch(`${API_URL}/agents/${id}/history`);
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data)) setHistory(data);
-      }
-    } catch (e) {}
-  };
+    const throttledFetch = () => {
+      if (fetchTimeoutRef.current) return;
+      fetchAll(true);
+      fetchTimeoutRef.current = setTimeout(() => {
+        fetchTimeoutRef.current = null;
+      }, 2000);
+    };
 
-  const fetchJobs = async () => {
-    try {
-      const res = await apiFetch(`${API_URL}/agents/${id}/jobs`);
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data)) setJobs(data);
-      }
-    } catch (e) {}
-  };
+    socket.on('dashboard:agents_updated', throttledFetch);
+    socket.on('dashboard:history_updated', throttledFetch);
+    socket.on('dashboard:restore_status', (data) => {
+      setActiveRestores((prev) => ({ ...prev, [data.restore_id]: data }));
+    });
 
-  const fetchDestinations = async () => {
-    try {
-      const res = await apiFetch(`${API_URL}/destinations`);
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data)) {
-          setDestinations(data);
-          if (data.length > 0) {
-            setJobForm(f => ({ ...f, destination_id: data[0].id }));
-          }
-        }
+    return () => {
+      active = false;
+      socket.disconnect();
+      socketRef.current = null;
+      if (fetchTimeoutRef.current) {
+        clearTimeout(fetchTimeoutRef.current);
+        fetchTimeoutRef.current = null;
       }
-    } catch (e) {}
-  };
-
-  const fetchStatusHistory = async () => {
-    try {
-      const res = await apiFetch(`${API_URL}/agents/${id}/status-history`);
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data)) setStatusHistory(data);
-      }
-    } catch (e) {}
-  };
+    };
+  }, [fetchAll]);
 
   const handleRenameSubmit = async (e) => {
     e.preventDefault();
@@ -257,30 +215,31 @@ export default function AgentDetails() {
       const res = await apiFetch(`${API_URL}/agents/${id}/rename`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: newName })
+        body: JSON.stringify({ name: newName }),
       });
       if (res.ok) {
         setRenameOpen(false);
-        fetchAgent();
+        showToast('Server renamed successfully');
+        fetchAll(true);
+      } else {
+        showToast('Failed to rename server', 'error');
       }
-    } catch (err) {
-      alert('Failed to rename agent');
+    } catch {
+      showToast('Failed to rename server', 'error');
     }
   };
 
   const handleDeleteSubmit = async () => {
     try {
-      const res = await apiFetch(`${API_URL}/agents/${id}`, {
-        method: 'DELETE'
-      });
+      const res = await apiFetch(`${API_URL}/agents/${id}`, { method: 'DELETE' });
       if (res.ok) {
         setDeleteOpen(false);
-        navigate('/');
+        navigate('/agents');
       } else {
-        alert('Failed to delete server agent');
+        showToast('Failed to delete server agent', 'error');
       }
-    } catch(err) {
-      alert('Delete request failed');
+    } catch {
+      showToast('Delete request failed', 'error');
     }
   };
 
@@ -297,32 +256,28 @@ export default function AgentDetails() {
       start_time: '02:00',
       weekly_day: '1',
       monthly_day: '1',
-      retention_days: '0'
+      retention_days: '0',
     });
-    setDbConfig({
-      host: 'localhost',
-      port: '',
-      user: 'root',
-      password: '',
-      database: ''
-    });
+    setDbConfig({ host: 'localhost', port: '', user: 'root', password: '', database: '' });
     setJobOpen(true);
   };
 
   const handleEditJob = (job) => {
-    const isDb = (job.backup_type === 'mysql' || job.backup_type === 'postgres');
+    const isDb = job.backup_type === 'mysql' || job.backup_type === 'postgres';
     let dbConf = { host: 'localhost', port: '', user: 'root', password: '', database: '' };
     let sources = '';
-    
+
     if (isDb) {
       try {
         dbConf = JSON.parse(job.source_paths);
-      } catch(e) {}
+      } catch {
+        /* ignore parse errors on legacy configs */
+      }
     } else {
       sources = job.source_paths;
     }
 
-    const cronParts = job.cron_schedule.split(' ');
+    const cronParts = String(job.cron_schedule || '').split(' ');
     let schedType = 'custom';
     let startTime = '02:00';
     let weeklyDay = '1';
@@ -357,27 +312,26 @@ export default function AgentDetails() {
       start_time: startTime,
       weekly_day: weeklyDay,
       monthly_day: monthlyDay,
-      retention_days: String(job.retention_days || 0)
+      retention_days: String(job.retention_days || 0),
     });
 
-    if (isDb) {
-      setDbConfig(dbConf);
-    }
-    
+    if (isDb) setDbConfig(dbConf);
     setJobOpen(true);
   };
 
-  const handleDeleteJob = async (jobId) => {
-    if (!window.confirm("Are you sure you want to delete this backup job?")) return;
+  const handleDeleteJobConfirm = async () => {
+    if (!deleteJobTarget) return;
     try {
-      const res = await apiFetch(`${API_URL}/jobs/${jobId}`, { method: 'DELETE' });
+      const res = await apiFetch(`${API_URL}/jobs/${deleteJobTarget.id}`, { method: 'DELETE' });
       if (res.ok) {
+        setDeleteJobTarget(null);
+        showToast('Backup job deleted');
         fetchAll(true);
       } else {
-        alert("Failed to delete backup job");
+        showToast('Failed to delete backup job', 'error');
       }
-    } catch(err) {
-      alert("Error deleting job");
+    } catch {
+      showToast('Error deleting job', 'error');
     }
   };
 
@@ -385,20 +339,21 @@ export default function AgentDetails() {
     try {
       const res = await apiFetch(`${API_URL}/jobs/${jobId}/run`, { method: 'POST' });
       if (res.ok) {
-        alert("Backup job triggered successfully!");
+        showToast('Backup job triggered! Progress will appear shortly.');
         fetchAll(true);
       } else {
-        alert("Failed to trigger backup job");
+        const d = await res.json();
+        showToast(d.error || 'Failed to trigger backup job', 'error');
       }
-    } catch(err) {
-      alert("Error triggering job");
+    } catch {
+      showToast('Error triggering job', 'error');
     }
   };
 
   const handleJobSubmit = async (e) => {
     e.preventDefault();
     try {
-      const isDb = (jobForm.backup_type === 'mysql' || jobForm.backup_type === 'postgres');
+      const isDb = jobForm.backup_type === 'mysql' || jobForm.backup_type === 'postgres';
       let parsedSources;
       if (isDb) {
         if (!dbConfig.database) {
@@ -407,11 +362,7 @@ export default function AgentDetails() {
         parsedSources = dbConfig;
       } else {
         const rawValue = jobForm.source_paths.trim();
-        if (rawValue.startsWith('[') && rawValue.endsWith(']')) {
-          parsedSources = JSON.parse(rawValue);
-        } else {
-          parsedSources = [rawValue];
-        }
+        parsedSources = rawValue.startsWith('[') && rawValue.endsWith(']') ? JSON.parse(rawValue) : [rawValue];
       }
 
       let parsedExcludes = [];
@@ -421,11 +372,11 @@ export default function AgentDetails() {
           if (rawExclude.startsWith('[') && rawExclude.endsWith(']')) {
             try {
               parsedExcludes = JSON.parse(rawExclude);
-            } catch(err) {
+            } catch {
               throw new Error('Exclude paths must be a valid JSON array or empty like []');
             }
           } else {
-            parsedExcludes = rawExclude.split(',').map(p => p.trim()).filter(p => p.length > 0);
+            parsedExcludes = rawExclude.split(',').map((p) => p.trim()).filter(Boolean);
           }
         }
       }
@@ -433,13 +384,13 @@ export default function AgentDetails() {
       let finalCron = jobForm.cron_schedule;
       if (jobForm.schedule_type === 'daily') {
         const [hours, minutes] = jobForm.start_time.split(':');
-        finalCron = `${parseInt(minutes)} ${parseInt(hours)} * * *`;
+        finalCron = `${parseInt(minutes, 10)} ${parseInt(hours, 10)} * * *`;
       } else if (jobForm.schedule_type === 'weekly') {
         const [hours, minutes] = jobForm.start_time.split(':');
-        finalCron = `${parseInt(minutes)} ${parseInt(hours)} * * ${jobForm.weekly_day}`;
+        finalCron = `${parseInt(minutes, 10)} ${parseInt(hours, 10)} * * ${jobForm.weekly_day}`;
       } else if (jobForm.schedule_type === 'monthly') {
         const [hours, minutes] = jobForm.start_time.split(':');
-        finalCron = `${parseInt(minutes)} ${parseInt(hours)} ${jobForm.monthly_day} * *`;
+        finalCron = `${parseInt(minutes, 10)} ${parseInt(hours, 10)} ${jobForm.monthly_day} * *`;
       }
 
       const res = await apiFetch(`${API_URL}/jobs`, {
@@ -454,45 +405,32 @@ export default function AgentDetails() {
           destination_id: jobForm.destination_id,
           backup_type: jobForm.backup_type,
           cron_schedule: finalCron,
-          retention_days: parseInt(jobForm.retention_days) || 0
-        })
+          retention_days: parseInt(jobForm.retention_days, 10) || 0,
+        }),
       });
       if (res.ok) {
         setJobOpen(false);
-        setJobForm({
-          id: '',
-          name: 'Scheduled Backup',
-          destination_id: destinations.length > 0 ? destinations[0].id : '',
-          source_paths: '["/var/www/html", "/etc"]',
-          exclude_paths: '["/proc", "/sys", "/dev", "/run", "/mnt", "/tmp"]',
-          backup_type: 'full',
-          cron_schedule: '0 2 * * *',
-          schedule_type: 'daily',
-          start_time: '02:00',
-          weekly_day: '1',
-          monthly_day: '1',
-          retention_days: '0'
-        });
-        fetchJobs();
+        showToast('Backup job saved!');
+        fetchAll(true);
       } else {
         const err = await res.json();
-        alert(err.error || 'Failed to schedule job');
+        showToast(err.error || 'Failed to schedule job', 'error');
       }
     } catch (err) {
-      alert(err.message || "Error: Source paths must be a valid JSON array like [\"/etc\", \"/var/log\"]");
+      showToast(err.message || 'Source paths must be a valid JSON array', 'error');
     }
   };
 
   const handleOpenRestoreModal = (item) => {
     setRestoreModal(item);
-    
-    const isDb = (item.backup_type === 'mysql' || item.backup_type === 'postgres');
+    const isDb = item.backup_type === 'mysql' || item.backup_type === 'postgres';
     let dbConf = { host: 'localhost', port: '', user: 'root', password: '', database: '' };
-    
     if (isDb && item.source_paths) {
       try {
         dbConf = JSON.parse(item.source_paths);
-      } catch(e) {}
+      } catch {
+        /* ignore parse errors */
+      }
     }
 
     setRestoreForm({
@@ -502,15 +440,14 @@ export default function AgentDetails() {
       db_port: dbConf.port || '',
       db_user: dbConf.user || 'root',
       db_password: dbConf.password || '',
-      db_database: dbConf.database || ''
+      db_database: dbConf.database || '',
     });
   };
 
   const handleRestoreClickForJob = (job) => {
-    // Find successful runs of this job
-    const jobHistory = history.filter(h => h.job_id === job.id && h.status === 'success');
+    const jobHistory = history.filter((h) => h.job_id === job.id && h.status === 'success');
     if (jobHistory.length === 0) {
-      alert("No successful backups found for this job yet.");
+      showToast('No successful backups found for this job yet.', 'warning');
       return;
     }
     handleOpenRestoreModal(jobHistory[0]);
@@ -520,14 +457,14 @@ export default function AgentDetails() {
     e.preventDefault();
     if (!restoreModal) return;
     try {
-      const paths = restoreForm.target_paths.split(',').map(p => p.trim()).filter(Boolean);
-      const isDb = (restoreModal.backup_type === 'mysql' || restoreModal.backup_type === 'postgres');
+      const paths = restoreForm.target_paths.split(',').map((p) => p.trim()).filter(Boolean);
+      const isDb = restoreModal.backup_type === 'mysql' || restoreModal.backup_type === 'postgres';
       const socketId = socketRef.current?.id;
-      
+
       const payload = {
         history_id: restoreModal.id,
         target_paths: paths,
-        restore_dir: restoreForm.restore_dir
+        restore_dir: restoreForm.restore_dir,
       };
 
       if (isDb) {
@@ -536,7 +473,7 @@ export default function AgentDetails() {
           port: restoreForm.db_port,
           user: restoreForm.db_user,
           password: restoreForm.db_password,
-          database: restoreForm.db_database
+          database: restoreForm.db_database,
         };
       }
 
@@ -544,767 +481,587 @@ export default function AgentDetails() {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
-          ...(socketId ? { 'x-socket-id': socketId } : {})
+          ...(socketId ? { 'x-socket-id': socketId } : {}),
         },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
       });
       if (res.ok) {
         const data = await res.json();
-        setActiveRestores(prev => ({
+        setActiveRestores((prev) => ({
           ...prev,
-          [data.restore_id]: { status: 'starting', progress: 0, logs: 'Initializing restore...' }
+          [data.restore_id]: {
+            restore_id: data.restore_id,
+            status: 'starting',
+            progress: 0,
+            logs: 'Initializing restore...',
+          },
         }));
         setRestoreModal(null);
-        setRestoreForm({
-          target_paths: '',
-          restore_dir: '',
-          db_host: 'localhost',
-          db_port: '',
-          db_user: 'root',
-          db_password: '',
-          db_database: ''
-        });
+        showToast('Restore started!');
       } else {
         const err = await res.json();
-        alert('Restore failed: ' + err.error);
+        showToast(`Restore failed: ${err.error}`, 'error');
       }
-    } catch(err) {
-      alert('Network error while triggering restore.');
+    } catch {
+      showToast('Network error while triggering restore.', 'error');
     }
   };
 
-  const getStatusChip = (status) => {
-    let color = 'default';
-    if (status === 'online' || status === 'success' || status === 'active' || status === 'ACTIVE') color = 'success';
-    if (status === 'offline' || status === 'failed' || status === 'paused' || status === 'PAUSED') color = 'error';
-    if (status === 'running' || status === 'starting') color = 'primary';
-    
+  if (loading) {
     return (
-      <Chip 
-        label={status.toUpperCase()} 
-        color={color} 
-        size="small" 
-        variant="outlined"
-        sx={{ fontWeight: 600, borderRadius: '6px' }}
-      />
-    );
-  };
-
-  if (loading) return (
-    <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: 300, gap: 2 }}>
-      <CircularProgress color="primary" />
-      <Typography variant="body2" sx={{ color: 'text.secondary' }}>Loading agent telemetry...</Typography>
-    </Box>
-  );
-
-  if (!agent) return (
-    <Box>
-      <Button 
-        variant="outlined" 
-        onClick={() => navigate('/')} 
-        startIcon={<ArrowBackIcon />}
-        sx={{ mb: 3 }}
-      >
-        Back to Dashboard
-      </Button>
-      <Alert severity="error">Agent details could not be found or loaded.</Alert>
-    </Box>
-  );
-
-  const successCount = history.filter(h => h.status === 'success').length;
-  const failedCount = history.filter(h => h.status === 'failed').length;
-
-  const renderUptimeTimeline = () => {
-    const totalBlocks = 24;
-    const historyBlocks = statusHistory || [];
-    const paddingCount = Math.max(0, totalBlocks - historyBlocks.length);
-    
-    const blocks = [];
-    for (let i = 0; i < paddingCount; i++) {
-      blocks.push({ hour: 'N/A', status: 'unknown' });
-    }
-    historyBlocks.forEach((h) => {
-      let formattedHour = 'Unknown Hour';
-      try {
-        const dateObj = new Date(h.hour_bucket + 'Z');
-        formattedHour = dateObj.toLocaleString([], { hour: '2-digit', minute: '2-digit' });
-      } catch (e) {}
-      blocks.push({ hour: formattedHour, status: h.status });
-    });
-
-    return (
-      <Box sx={{ mt: 1 }}>
-        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1.5 }}>
-          <Typography variant="caption" sx={{ fontWeight: 700, color: 'text.secondary', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-            Liveness Timeline (Last 24 Hours)
-          </Typography>
-          <Typography variant="caption" sx={{ fontWeight: 700, color: agent.status === 'online' ? 'success.main' : 'error.main' }}>
-            {agent.status === 'online' ? '● ONLINE' : '● OFFLINE'}
-          </Typography>
-        </Box>
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-          {blocks.map((b, idx) => {
-            let color = theme.palette.mode === 'dark' ? '#334155' : '#cbd5e1';
-            if (b.status === 'online') color = '#10b981';
-            if (b.status === 'offline') color = '#f43f5e';
-            
-            return (
-              <Tooltip key={idx} title={b.status === 'unknown' ? 'No history recorded' : `${b.hour}: ${b.status.toUpperCase()}`} arrow>
-                <Box 
-                  sx={{ 
-                    flex: 1, 
-                    height: 24, 
-                    bgcolor: color, 
-                    borderRadius: '4px',
-                    cursor: 'pointer',
-                    transition: 'transform 0.15s ease',
-                    '&:hover': { transform: 'scaleY(1.2)', opacity: 0.9 }
-                  }} 
-                />
-              </Tooltip>
-            );
-          })}
-        </Box>
-        <Box sx={{ display: 'flex', justifyContent: 'space-between', mt: 1, color: 'text.secondary' }}>
-          <Typography variant="caption">24h ago</Typography>
-          <Typography variant="caption">Now</Typography>
-        </Box>
+      <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: 260, gap: 1.5 }}>
+        <CircularProgress size={30} />
+        <Typography variant="body2" color="text.secondary">
+          Loading agent telemetry...
+        </Typography>
       </Box>
     );
-  };
+  }
+
+  if (!agent) {
+    return (
+      <Box>
+        <Button variant="outlined" onClick={() => navigate('/')} startIcon={<ArrowBackIcon />} sx={{ mb: 2 }}>
+          Back to Dashboard
+        </Button>
+        <Alert severity="error">Agent details could not be found or loaded.</Alert>
+      </Box>
+    );
+  }
+
+  const successCount = history.filter((h) => h.status === 'success').length;
+  const failedCount = history.filter((h) => h.status === 'failed').length;
+
+  const totalBlocks = 24;
+  const paddingCount = Math.max(0, totalBlocks - statusHistory.length);
+  const timelineBlocks = [];
+  for (let i = 0; i < paddingCount; i++) timelineBlocks.push({ hour: 'N/A', status: 'unknown' });
+  statusHistory.forEach((h) => {
+    let formattedHour = 'Unknown';
+    try {
+      formattedHour = new Date(h.hour_bucket + 'Z').toLocaleString([], { hour: '2-digit', minute: '2-digit' });
+    } catch {
+      formattedHour = 'Unknown';
+    }
+    timelineBlocks.push({ hour: formattedHour, status: h.status });
+  });
 
   return (
     <Box>
-      {/* Back & Actions Header */}
-      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 4, flexWrap: 'wrap' }}>
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-          <Button
-            variant="outlined"
-            onClick={() => navigate('/')}
-            startIcon={<ArrowBackIcon />}
-            sx={{ borderColor: theme.palette.mode === 'dark' ? 'rgba(69, 162, 158, 0.3)' : 'rgba(0,0,0,0.15)', color: 'text.primary' }}
-          >
+      {/* Header & Action Buttons */}
+      <Box
+        sx={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: { xs: 'stretch', sm: 'center' },
+          flexDirection: { xs: 'column', sm: 'row' },
+          gap: 1.5,
+          mb: 2.5,
+        }}
+      >
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, flexWrap: 'wrap' }}>
+          <Button variant="outlined" size="small" onClick={() => navigate('/')} startIcon={<ArrowBackIcon />}>
             Back
           </Button>
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-            <ServerIcon sx={{ color: 'primary.main', fontSize: 28 }} />
-            <Typography variant="h5" sx={{ fontWeight: 700, fontFamily: "'Outfit', sans-serif", color: theme.palette.mode === 'dark' ? '#fff' : 'text.primary' }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+            <ServerIcon color="primary" />
+            <Typography variant="h6" sx={{ fontWeight: 700 }}>
               {agent.name || agent.hostname || 'Enrolled Server'}
             </Typography>
-            <IconButton onClick={() => { setNewName(agent.name || ''); setRenameOpen(true); }} size="small" sx={{ color: 'text.secondary', '&:hover': { color: 'primary.main' } }}>
+            <IconButton size="small" aria-label="Rename server" onClick={() => { setNewName(agent.name || ''); setRenameOpen(true); }}>
               <EditIcon fontSize="small" />
             </IconButton>
-            {getStatusChip(agent.status)}
+            <StatusChip status={agent.status} />
           </Box>
         </Box>
 
-        <Box sx={{ display: 'flex', gap: 1.5 }}>
-          <Button
-            variant="outlined"
-            color="error"
-            startIcon={<DeleteIcon />}
-            onClick={() => setDeleteOpen(true)}
-            sx={{ fontWeight: 600 }}
-          >
-            Delete Server
+        <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+          <Button variant="outlined" color="error" size="small" startIcon={<DeleteIcon />} onClick={() => setDeleteOpen(true)}>
+            Delete
           </Button>
-          <Button
-            variant="contained"
-            color="primary"
-            startIcon={<AddIcon />}
-            onClick={handleNewJobClick}
-            sx={{ fontWeight: 600 }}
-          >
-            Schedule Backup Job
+          <Button variant="contained" color="primary" size="small" startIcon={<AddIcon />} onClick={handleNewJobClick}>
+            Schedule Job
           </Button>
         </Box>
       </Box>
 
-      {/* Server Metadata & Availability Timeline Card */}
-      <Card sx={{ mb: 4 }}>
-        <CardContent sx={{ p: 3 }}>
-          <Grid container spacing={4}>
-            
-            {/* Metadata column */}
-            <Grid item xs={12} md={6}>
-              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 2, color: 'primary.main', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+      {/* Specs & 24h Liveness Card */}
+      <Card sx={{ mb: 2.5 }}>
+        <CardContent sx={{ p: { xs: 2, sm: 2.5 } }}>
+          <Grid container spacing={2.5} alignItems="center">
+            <Grid size={{ xs: 12, md: 6 }}>
+              <Typography variant="caption" sx={{ fontWeight: 700, color: 'primary.main', textTransform: 'uppercase', letterSpacing: '0.05em', display: 'block', mb: 1.5 }}>
                 Server Specifications
               </Typography>
-              <Grid container spacing={2}>
-                <Grid item xs={6}>
-                  <Typography variant="caption" display="block" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                    AGENT IDENTIFIER (ID)
-                  </Typography>
-                  <Typography variant="body2" sx={{ fontWeight: 700, fontFamily: 'monospace' }}>
-                    {agent.id}
+              <Grid container spacing={1.5}>
+                <Grid size={{ xs: 6 }}>
+                  <Typography variant="caption" color="text.secondary" display="block">Agent ID</Typography>
+                  <Typography variant="body2" sx={{ fontWeight: 700, fontFamily: "'JetBrains Mono', monospace" }} noWrap>{agent.id}</Typography>
+                </Grid>
+                <Grid size={{ xs: 6 }}>
+                  <Typography variant="caption" color="text.secondary" display="block">IP Address</Typography>
+                  <Typography variant="body2" sx={{ fontWeight: 700, color: 'primary.main', fontFamily: "'JetBrains Mono', monospace" }}>
+                    {agent.ip_address || 'Unknown'}
                   </Typography>
                 </Grid>
-                <Grid item xs={6}>
-                  <Typography variant="caption" display="block" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                    SERVER IP ADDRESS
-                  </Typography>
-                  <Typography variant="body2" sx={{ fontWeight: 700, color: 'primary.main', fontFamily: 'monospace' }}>
-                    {agent.ip_address || 'Unknown IP'}
-                  </Typography>
+                <Grid size={{ xs: 6 }}>
+                  <Typography variant="caption" color="text.secondary" display="block">Platform</Typography>
+                  <Typography variant="body2" sx={{ fontWeight: 600, textTransform: 'capitalize' }}>{agent.platform || 'N/A'}</Typography>
                 </Grid>
-                <Grid item xs={6}>
-                  <Typography variant="caption" display="block" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                    OPERATING SYSTEM
-                  </Typography>
-                  <Typography variant="body2" sx={{ fontWeight: 600, textTransform: 'capitalize' }}>
-                    {agent.platform || 'N/A'}
-                  </Typography>
-                </Grid>
-                <Grid item xs={6}>
-                  <Typography variant="caption" display="block" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                    LAST HEARTBEAT
-                  </Typography>
+                <Grid size={{ xs: 6 }}>
+                  <Typography variant="caption" color="text.secondary" display="block">Last Heartbeat</Typography>
                   <Typography variant="body2" sx={{ fontWeight: 600 }}>
                     {agent.last_seen ? formatDistanceToNow(new Date(agent.last_seen + 'Z'), { addSuffix: true }) : 'Never seen'}
                   </Typography>
                 </Grid>
-                <Grid item xs={6}>
-                  <Typography variant="caption" display="block" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                    MASTER SERVER TIME
-                  </Typography>
-                  <Typography variant="body2" sx={{ fontWeight: 600, color: 'primary.main', fontFamily: 'monospace' }}>
-                    {serverTime ? new Date(serverTime).toLocaleString() : 'Loading...'}
+                <Grid size={{ xs: 12 }}>
+                  <Typography variant="caption" color="text.secondary" display="block">Master Server Time</Typography>
+                  <Typography variant="caption" sx={{ fontWeight: 600, fontFamily: "'JetBrains Mono', monospace", color: 'primary.main' }}>
+                    {serverTime ? new Date(serverTime).toLocaleString() : '—'}
                   </Typography>
                 </Grid>
               </Grid>
             </Grid>
 
-            {/* Timeline column */}
-            <Grid item xs={12} md={6} sx={{ display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
-              {renderUptimeTimeline()}
+            <Grid size={{ xs: 12, md: 6 }}>
+              <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1 }}>
+                <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, textTransform: 'uppercase' }}>
+                  Liveness Timeline (Last 24h)
+                </Typography>
+                <Typography variant="caption" sx={{ fontWeight: 700, color: agent.status === 'online' ? 'success.main' : 'error.main' }}>
+                  {agent.status === 'online' ? 'ONLINE' : 'OFFLINE'}
+                </Typography>
+              </Box>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.4 }}>
+                {timelineBlocks.map((b, idx) => {
+                  let color = theme.palette.mode === 'dark' ? '#334155' : '#cbd5e1';
+                  if (b.status === 'online') color = theme.palette.success.main;
+                  if (b.status === 'offline') color = theme.palette.error.main;
+                  return (
+                    <Tooltip key={idx} title={b.status === 'unknown' ? 'No history recorded' : `${b.hour}: ${b.status.toUpperCase()}`} arrow>
+                      <Box sx={{ flex: 1, height: 22, bgcolor: color, borderRadius: '4px' }} />
+                    </Tooltip>
+                  );
+                })}
+              </Box>
+              <Box sx={{ display: 'flex', justifyContent: 'space-between', mt: 0.75, color: 'text.secondary' }}>
+                <Typography variant="caption">24h ago</Typography>
+                <Typography variant="caption">Now</Typography>
+              </Box>
             </Grid>
-
           </Grid>
         </CardContent>
       </Card>
 
-      {/* Live Telemetry Gauges Grid */}
-      <Grid container spacing={3} sx={{ mb: 4 }}>
-        <Grid item xs={12} sm={6} md={4} lg={2}>
-          <MetricGauge
-            label="CPU Load (1m)"
-            value={agent.cpu_load}
-            unit=""
-            color="warning.main"
-            icon={<CpuIcon fontSize="small" />}
-          />
+      {/* Telemetry Gauges */}
+      <Grid container spacing={2} sx={{ mb: 2.5 }}>
+        <Grid size={{ xs: 6, sm: 4, md: 2 }}>
+          <MetricGauge label="CPU Load" value={agent.cpu_load} unit="" color="warning.main" icon={<CpuIcon fontSize="small" />} />
         </Grid>
-        <Grid item xs={12} sm={6} md={4} lg={2}>
-          <MetricGauge
-            label="RAM Usage"
-            value={agent.ram_usage}
-            unit="%"
-            color="primary.main"
-            icon={<MemoryIcon fontSize="small" />}
-          />
+        <Grid size={{ xs: 6, sm: 4, md: 2 }}>
+          <MetricGauge label="RAM" value={agent.ram_usage} unit="%" color="primary.main" icon={<MemoryIcon fontSize="small" />} />
         </Grid>
-        <Grid item xs={12} sm={6} md={4} lg={3}>
-          <MetricGauge
-            label="Server Uptime"
-            value={formatUptime(agent.uptime)}
-            unit=""
-            color="success.main"
-            icon={<ClockIcon fontSize="small" />}
-          />
+        <Grid size={{ xs: 6, sm: 4, md: 2 }}>
+          <MetricGauge label="Uptime" value={formatUptime(agent.uptime)} unit="" color="success.main" icon={<ClockIcon fontSize="small" />} />
         </Grid>
-        <Grid item xs={12} sm={6} md={4} lg={2}>
-          <MetricGauge
-            label="Success Jobs"
-            value={successCount}
-            unit=""
-            color="success.main"
-            icon={<CheckCircleIcon fontSize="small" />}
-          />
+        <Grid size={{ xs: 6, sm: 4, md: 2 }}>
+          <MetricGauge label="Succeeded" value={successCount} unit="" color="success.main" icon={<CheckCircleIcon fontSize="small" />} />
         </Grid>
-        <Grid item xs={12} sm={6} md={4} lg={2}>
-          <MetricGauge
-            label="Failed Jobs"
-            value={failedCount}
-            unit=""
-            color="error.main"
-            icon={<CancelIcon fontSize="small" />}
-          />
+        <Grid size={{ xs: 6, sm: 4, md: 2 }}>
+          <MetricGauge label="Failed" value={failedCount} unit="" color="error.main" icon={<CancelIcon fontSize="small" />} />
         </Grid>
-        <Grid item xs={12} sm={6} md={4} lg={1}>
-          <MetricGauge
-            label="Jobs"
-            value={jobs.length}
-            unit=""
-            color="primary.main"
-            icon={<SettingsIcon fontSize="small" />}
-          />
+        <Grid size={{ xs: 6, sm: 4, md: 2 }}>
+          <MetricGauge label="Jobs" value={jobs.length} unit="" color="primary.main" icon={<SettingsIcon fontSize="small" />} />
         </Grid>
       </Grid>
 
       {/* Active Restores */}
       {Object.values(activeRestores).length > 0 && (
-        <Card sx={{ mb: 4 }}>
-          <CardContent sx={{ p: 3 }}>
-            <Typography variant="h6" sx={{ fontWeight: 700, mb: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
-              <RestoreIcon color="primary" /> Active Restores
+        <Card sx={{ mb: 2.5 }}>
+          <CardContent sx={{ p: { xs: 2, sm: 2.5 } }}>
+            <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 1.5, display: 'flex', alignItems: 'center', gap: 1 }}>
+              <RestoreIcon color="primary" fontSize="small" /> Active Restores
             </Typography>
-            <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
-              <Table>
-                <TableHead>
-                  <TableRow>
-                    <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Status</TableCell>
-                    <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Progress</TableCell>
-                    <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Logs</TableCell>
-                  </TableRow>
-                </TableHead>
-                <TableBody>
-                  {Object.values(activeRestores).map(restore => (
-                    <TableRow key={restore.restore_id}>
-                      <TableCell>{getStatusChip(restore.status)}</TableCell>
-                      <TableCell sx={{ minWidth: 150 }}>
-                        {restore.status === 'running' || restore.status === 'starting' ? (
-                          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
-                            <LinearProgress 
-                              variant="determinate" 
-                              value={restore.progress} 
-                              sx={{ flexGrow: 1, height: 6, borderRadius: 3 }}
-                            />
-                            <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                              {restore.progress}%
-                            </Typography>
-                          </Box>
-                        ) : restore.status === 'success' ? (
-                          <Typography variant="body2" sx={{ fontWeight: 600, color: 'success.main' }}>100%</Typography>
-                        ) : (
-                          <Typography variant="body2">—</Typography>
-                        )}
-                      </TableCell>
-                      <TableCell sx={{ maxWidth: '300px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'text.secondary', fontSize: '0.85rem' }}>
-                        {restore.logs}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </TableContainer>
+            <Stack spacing={1.25}>
+              {Object.values(activeRestores).map((restore) => (
+                <Paper
+                  key={restore.restore_id}
+                  sx={{
+                    p: 1.5,
+                    borderRadius: 2,
+                    border: `1px solid ${theme.palette.divider}`,
+                    bgcolor: theme.palette.mode === 'dark' ? 'rgba(15,23,42,0.45)' : 'rgba(255,255,255,0.65)',
+                  }}
+                >
+                  <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 0.75 }}>
+                    <StatusChip status={restore.status} />
+                    <Typography variant="caption" sx={{ fontWeight: 700 }}>
+                      {restore.progress ?? 0}%
+                    </Typography>
+                  </Box>
+                  <LinearProgress variant="determinate" value={restore.progress || 0} sx={{ height: 5, borderRadius: 2, mb: 0.75 }} />
+                  <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                    {restore.logs}
+                  </Typography>
+                </Paper>
+              ))}
+            </Stack>
           </CardContent>
         </Card>
       )}
 
-      {/* Backup History */}
-      <Card sx={{ mb: 4 }}>
-        <CardContent sx={{ p: 3 }}>
-          <Typography variant="h6" sx={{ fontWeight: 700, mb: 2, display: 'flex', alignItems: 'center', gap: 1, fontFamily: "'Outfit', sans-serif" }}>
-            <HistoryIcon color="primary" /> Backup History
-          </Typography>
-          <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
-            <Table>
-              <TableHead>
-                <TableRow>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Job Name</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Type</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Status</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Progress</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Started</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Ended</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Log</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Actions</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {history.map(item => (
-                  <TableRow key={item.id}>
-                    <TableCell sx={{ fontWeight: 600 }}>
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                        { (item.backup_type === 'mysql' || item.backup_type === 'postgres') ? (
-                          <StorageIcon sx={{ fontSize: 18, color: 'secondary.main' }} />
-                        ) : (
-                          <FolderIcon sx={{ fontSize: 18, color: 'primary.main' }} />
-                        )}
-                        {item.job_name}
-                      </Box>
-                    </TableCell>
-                    <TableCell>
-                      <Chip 
-                        label={item.backup_type ? item.backup_type.toUpperCase() : 'FULL'} 
-                        size="small" 
-                        color={(item.backup_type === 'mysql' || item.backup_type === 'postgres') ? 'secondary' : 'default'}
-                        sx={{ fontWeight: 600, borderRadius: '4px' }}
-                      />
-                    </TableCell>
-                    <TableCell>{getStatusChip(item.status)}</TableCell>
-                    <TableCell>
-                      {item.status === 'running' ? (
-                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, minWidth: 120 }}>
-                          <LinearProgress 
-                            variant="determinate" 
-                            value={item.progress} 
-                            sx={{ flexGrow: 1, height: 6, borderRadius: 3 }}
-                          />
-                          <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                            {item.progress}%
-                          </Typography>
-                        </Box>
-                      ) : item.status === 'success' ? (
-                        <Typography variant="body2" sx={{ fontWeight: 600, color: 'success.main' }}>100%</Typography>
-                      ) : (
-                        <Typography variant="body2">—</Typography>
-                      )}
-                    </TableCell>
-                    <TableCell sx={{ color: 'text.secondary' }}>
-                      {formatDistanceToNow(new Date(item.start_time + 'Z'), { addSuffix: true })}
-                    </TableCell>
-                    <TableCell sx={{ color: 'text.secondary' }}>
-                      {item.end_time ? formatDistanceToNow(new Date(item.end_time + 'Z'), { addSuffix: true }) : '—'}
-                    </TableCell>
-                    <TableCell sx={{ maxWidth: '250px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'text.secondary', fontSize: '0.85rem' }}>
-                      {item.logs}
-                    </TableCell>
-                    <TableCell>
-                      {item.status === 'success' && (
-                        <Button 
-                          variant="contained" 
-                          color="primary" 
-                          size="small"
-                          onClick={() => handleOpenRestoreModal(item)}
-                          sx={{ py: 0.5 }}
-                        >
-                          Restore
-                        </Button>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                ))}
-                {history.length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={8} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                      No backup history for this agent yet.
-                    </TableCell>
-                  </TableRow>
-                )}
-              </TableBody>
-            </Table>
-          </TableContainer>
-        </CardContent>
-      </Card>
-
       {/* Scheduled Jobs */}
-      <Card sx={{ mb: 4 }}>
-        <CardContent sx={{ p: 3 }}>
-          <Typography variant="h6" sx={{ fontWeight: 700, mb: 2, display: 'flex', alignItems: 'center', gap: 1, fontFamily: "'Outfit', sans-serif" }}>
-            <SettingsIcon color="primary" /> Scheduled Jobs
+      <Card sx={{ mb: 2.5 }}>
+        <CardContent sx={{ p: { xs: 2, sm: 2.5 } }}>
+          <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
+            <SettingsIcon color="primary" fontSize="small" /> Scheduled Jobs
           </Typography>
-          <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
-            <Table>
-              <TableHead>
-                <TableRow>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Name</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Type</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Schedule</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Details / Targets</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Status</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }} align="right">Actions</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {jobs.map(job => (
-                  <TableRow key={job.id}>
-                    <TableCell sx={{ fontWeight: 600 }}>
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                        { (job.backup_type === 'mysql' || job.backup_type === 'postgres') ? (
-                          <StorageIcon sx={{ fontSize: 18, color: 'secondary.main' }} />
-                        ) : (
-                          <FolderIcon sx={{ fontSize: 18, color: 'primary.main' }} />
-                        )}
-                        {job.name}
+
+          {jobs.length === 0 ? (
+            <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: 'center' }}>
+              No jobs scheduled for this agent.
+            </Typography>
+          ) : isMobile ? (
+            <Stack spacing={1.5}>
+              {jobs.map((job) => {
+                const isDb = job.backup_type === 'mysql' || job.backup_type === 'postgres';
+                let targetSummary = `Sources: ${job.source_paths}`;
+                if (isDb) {
+                  try {
+                    const conf = JSON.parse(job.source_paths);
+                    targetSummary = `DB "${conf.database}" @ ${conf.host}`;
+                  } catch {
+                    targetSummary = 'Database Config';
+                  }
+                }
+                return (
+                  <Paper
+                    key={job.id}
+                    sx={{
+                      p: 1.75,
+                      borderRadius: 2.5,
+                      border: `1px solid ${theme.palette.divider}`,
+                      bgcolor: theme.palette.mode === 'dark' ? 'rgba(15,23,42,0.45)' : 'rgba(255,255,255,0.65)',
+                    }}
+                  >
+                    <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1, mb: 0.75 }}>
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, minWidth: 0 }}>
+                        {isDb ? <StorageIcon fontSize="small" color="secondary" /> : <FolderIcon fontSize="small" color="primary" />}
+                        <Typography variant="body2" sx={{ fontWeight: 700 }} noWrap>{job.name}</Typography>
                       </Box>
-                    </TableCell>
-                    <TableCell>
-                      <Chip 
-                        label={job.backup_type ? job.backup_type.toUpperCase() : 'FULL'} 
-                        size="small" 
-                        color={(job.backup_type === 'mysql' || job.backup_type === 'postgres') ? 'secondary' : 'default'}
-                        sx={{ fontWeight: 600, borderRadius: '4px' }}
-                      />
-                    </TableCell>
-                    <TableCell sx={{ fontFamily: 'monospace', color: 'primary.main' }}>{job.cron_schedule}</TableCell>
-                    <TableCell sx={{ fontSize: 13, color: 'text.secondary' }}>
-                      { (job.backup_type === 'mysql' || job.backup_type === 'postgres') ? (
-                        (() => {
-                          try {
-                            const conf = JSON.parse(job.source_paths);
-                            return `Database: "${conf.database}" @ ${conf.host}`;
-                          } catch(e) {
-                            return 'Database Config';
-                          }
-                        })()
-                      ) : (
-                        `Sources: ${job.source_paths} | Excludes: ${job.exclude_paths || '[]'}`
-                      )}
-                    </TableCell>
-                    <TableCell>{getStatusChip(job.is_active ? 'active' : 'paused')}</TableCell>
-                    <TableCell align="right">
-                      <Tooltip title="Run Backup Now">
-                        <IconButton size="small" sx={{ color: 'success.main', mr: 1 }} onClick={() => handleRunJob(job.id)}>
-                          <PlayIcon fontSize="small" />
-                        </IconButton>
-                      </Tooltip>
-                      <Tooltip title="Restore from Job Backups">
-                        <IconButton size="small" color="primary" onClick={() => handleRestoreClickForJob(job)} sx={{ mr: 1 }}>
-                          <RestoreIcon fontSize="small" />
-                        </IconButton>
-                      </Tooltip>
-                      <Tooltip title="Edit Job">
-                        <IconButton size="small" color="primary" onClick={() => handleEditJob(job)} sx={{ mr: 1 }}>
-                          <EditIcon fontSize="small" />
-                        </IconButton>
-                      </Tooltip>
-                      <Tooltip title="Delete Job">
-                        <IconButton size="small" color="error" onClick={() => handleDeleteJob(job.id)}>
-                          <DeleteIcon fontSize="small" />
-                        </IconButton>
-                      </Tooltip>
-                    </TableCell>
-                  </TableRow>
-                ))}
-                {jobs.length === 0 && (
+                      <StatusChip status={job.is_active ? 'active' : 'paused'} />
+                    </Box>
+
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1, flexWrap: 'wrap' }}>
+                      <Chip label={(job.backup_type || 'full').toUpperCase()} size="small" color={isDb ? 'secondary' : 'default'} />
+                      <Typography variant="caption" sx={{ fontFamily: "'JetBrains Mono', monospace", color: 'primary.main' }}>
+                        {job.cron_schedule}
+                      </Typography>
+                    </Box>
+
+                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1.25, wordBreak: 'break-word' }}>
+                      {targetSummary}
+                    </Typography>
+
+                    <Divider sx={{ mb: 1 }} />
+                    <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 0.75 }}>
+                      <Button size="small" variant="outlined" color="success" startIcon={<PlayIcon />} onClick={() => handleRunJob(job.id)}>
+                        Run
+                      </Button>
+                      <IconButton size="small" color="primary" aria-label="Restore from job" onClick={() => handleRestoreClickForJob(job)}>
+                        <RestoreIcon fontSize="small" />
+                      </IconButton>
+                      <IconButton size="small" color="primary" aria-label="Edit job" onClick={() => handleEditJob(job)}>
+                        <EditIcon fontSize="small" />
+                      </IconButton>
+                      <IconButton size="small" color="error" aria-label="Delete job" onClick={() => setDeleteJobTarget(job)}>
+                        <DeleteIcon fontSize="small" />
+                      </IconButton>
+                    </Box>
+                  </Paper>
+                );
+              })}
+            </Stack>
+          ) : (
+            <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
+              <Table size="small">
+                <TableHead>
                   <TableRow>
-                    <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                      No jobs scheduled for this agent.
-                    </TableCell>
+                    <TableCell>Name</TableCell>
+                    <TableCell>Type</TableCell>
+                    <TableCell>Schedule</TableCell>
+                    <TableCell>Targets</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell align="right">Actions</TableCell>
                   </TableRow>
-                )}
-              </TableBody>
-            </Table>
-          </TableContainer>
+                </TableHead>
+                <TableBody>
+                  {jobs.map((job) => {
+                    const isDb = job.backup_type === 'mysql' || job.backup_type === 'postgres';
+                    return (
+                      <TableRow key={job.id} hover>
+                        <TableCell sx={{ fontWeight: 600 }}>
+                          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+                            {isDb ? <StorageIcon sx={{ fontSize: 17, color: 'secondary.main' }} /> : <FolderIcon sx={{ fontSize: 17, color: 'primary.main' }} />}
+                            {job.name}
+                          </Box>
+                        </TableCell>
+                        <TableCell>
+                          <Chip label={(job.backup_type || 'full').toUpperCase()} size="small" color={isDb ? 'secondary' : 'default'} />
+                        </TableCell>
+                        <TableCell sx={{ fontFamily: "'JetBrains Mono', monospace", color: 'primary.main' }}>{job.cron_schedule}</TableCell>
+                        <TableCell sx={{ fontSize: '0.8rem', color: 'text.secondary', maxWidth: 320 }}>
+                          {isDb
+                            ? (() => {
+                                try {
+                                  const conf = JSON.parse(job.source_paths);
+                                  return `Database "${conf.database}" @ ${conf.host}`;
+                                } catch {
+                                  return 'Database Config';
+                                }
+                              })()
+                            : `Sources: ${job.source_paths}`}
+                        </TableCell>
+                        <TableCell><StatusChip status={job.is_active ? 'active' : 'paused'} /></TableCell>
+                        <TableCell align="right">
+                          <Tooltip title="Run Backup Now">
+                            <IconButton size="small" color="success" aria-label="Run job now" onClick={() => handleRunJob(job.id)}>
+                              <PlayIcon fontSize="small" />
+                            </IconButton>
+                          </Tooltip>
+                          <Tooltip title="Restore from Latest Backup">
+                            <IconButton size="small" color="primary" aria-label="Restore job" onClick={() => handleRestoreClickForJob(job)}>
+                              <RestoreIcon fontSize="small" />
+                            </IconButton>
+                          </Tooltip>
+                          <Tooltip title="Edit Job">
+                            <IconButton size="small" color="primary" aria-label="Edit job" onClick={() => handleEditJob(job)}>
+                              <EditIcon fontSize="small" />
+                            </IconButton>
+                          </Tooltip>
+                          <Tooltip title="Delete Job">
+                            <IconButton size="small" color="error" aria-label="Delete job" onClick={() => setDeleteJobTarget(job)}>
+                              <DeleteIcon fontSize="small" />
+                            </IconButton>
+                          </Tooltip>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
         </CardContent>
       </Card>
 
-      {/* Restore Dialog Modal */}
-      <Dialog 
-        open={Boolean(restoreModal)} 
-        onClose={() => setRestoreModal(null)}
-        PaperProps={{
-          sx: {
-            border: `1px solid ${theme.palette.mode === 'dark' ? 'rgba(69, 162, 158, 0.2)' : 'rgba(0, 0, 0, 0.08)'}`,
-            bgcolor: 'background.paper',
-            borderRadius: 3
-          }
-        }}
-      >
-        <DialogTitle sx={{ fontWeight: 700, fontFamily: "'Outfit', sans-serif", color: theme.palette.mode === 'dark' ? '#fff' : 'text.primary' }}>
-          Restore Backup
-        </DialogTitle>
+      {/* Backup History */}
+      <Card>
+        <CardContent sx={{ p: { xs: 2, sm: 2.5 } }}>
+          <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
+            <HistoryIcon color="primary" fontSize="small" /> Backup History
+          </Typography>
+
+          {history.length === 0 ? (
+            <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: 'center' }}>
+              No backup history recorded for this agent yet.
+            </Typography>
+          ) : isMobile ? (
+            <Stack spacing={1.5}>
+              {history.map((item) => {
+                const isDb = item.backup_type === 'mysql' || item.backup_type === 'postgres';
+                return (
+                  <Paper
+                    key={item.id}
+                    sx={{
+                      p: 1.75,
+                      borderRadius: 2.5,
+                      border: `1px solid ${theme.palette.divider}`,
+                      bgcolor: theme.palette.mode === 'dark' ? 'rgba(15,23,42,0.45)' : 'rgba(255,255,255,0.65)',
+                    }}
+                  >
+                    <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1, mb: 0.75 }}>
+                      <Typography variant="body2" sx={{ fontWeight: 700 }} noWrap>{item.job_name}</Typography>
+                      <StatusChip status={item.status} />
+                    </Box>
+                    <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', mb: 1 }}>
+                      <Chip label={(item.backup_type || 'full').toUpperCase()} size="small" color={isDb ? 'secondary' : 'default'} />
+                      <Typography variant="caption" color="text.secondary">
+                        {formatDistanceToNow(new Date(item.start_time + 'Z'), { addSuffix: true })}
+                      </Typography>
+                    </Box>
+                    {item.logs && (
+                      <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1, wordBreak: 'break-word' }}>
+                        {item.logs}
+                      </Typography>
+                    )}
+                    {item.status === 'success' && (
+                      <Button variant="contained" size="small" fullWidth onClick={() => handleOpenRestoreModal(item)}>
+                        Restore Backup
+                      </Button>
+                    )}
+                  </Paper>
+                );
+              })}
+            </Stack>
+          ) : (
+            <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
+              <Table size="small">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Job Name</TableCell>
+                    <TableCell>Type</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell>Progress</TableCell>
+                    <TableCell>Started</TableCell>
+                    <TableCell>Log</TableCell>
+                    <TableCell align="right">Actions</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {history.map((item) => {
+                    const isDb = item.backup_type === 'mysql' || item.backup_type === 'postgres';
+                    return (
+                      <TableRow key={item.id} hover>
+                        <TableCell sx={{ fontWeight: 600 }}>{item.job_name}</TableCell>
+                        <TableCell>
+                          <Chip label={(item.backup_type || 'full').toUpperCase()} size="small" color={isDb ? 'secondary' : 'default'} />
+                        </TableCell>
+                        <TableCell><StatusChip status={item.status} /></TableCell>
+                        <TableCell>
+                          {item.status === 'running' ? (
+                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 100 }}>
+                              <LinearProgress variant="determinate" value={item.progress || 0} sx={{ flexGrow: 1, height: 5, borderRadius: 2 }} />
+                              <Typography variant="caption">{item.progress}%</Typography>
+                            </Box>
+                          ) : item.status === 'success' ? (
+                            <Typography variant="body2" color="success.main" sx={{ fontWeight: 700 }}>100%</Typography>
+                          ) : '—'}
+                        </TableCell>
+                        <TableCell color="text.secondary">
+                          {formatDistanceToNow(new Date(item.start_time + 'Z'), { addSuffix: true })}
+                        </TableCell>
+                        <TableCell sx={{ maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'text.secondary' }}>
+                          {item.logs || '—'}
+                        </TableCell>
+                        <TableCell align="right">
+                          {item.status === 'success' && (
+                            <Button variant="contained" size="small" onClick={() => handleOpenRestoreModal(item)}>
+                              Restore
+                            </Button>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Restore Modal */}
+      <Dialog open={Boolean(restoreModal)} onClose={() => setRestoreModal(null)} fullScreen={fullScreenDialog} fullWidth maxWidth="sm">
+        <DialogTitle sx={{ fontWeight: 700 }}>Restore Backup</DialogTitle>
         <DialogContent>
           {restoreModal && (
-            <Box component="form" sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, pt: 1, minWidth: 400 }}>
-              <FormControl fullWidth>
-                <InputLabel id="restore-point-label">Select Backup Point (Date/Time)</InputLabel>
+            <Box component="form" sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 1 }}>
+              <FormControl fullWidth size="small">
+                <InputLabel id="restore-point-label">Backup Snapshot Point</InputLabel>
                 <Select
                   labelId="restore-point-label"
-                  label="Select Backup Point (Date/Time)"
+                  label="Backup Snapshot Point"
                   value={restoreModal.id}
                   onChange={(e) => {
-                    const selected = history.find(h => h.id === e.target.value);
+                    const selected = history.find((h) => h.id === e.target.value);
                     if (selected) handleOpenRestoreModal(selected);
                   }}
                 >
                   {history
-                    .filter(h => h.job_id === restoreModal.job_id && h.status === 'success')
-                    .map(h => (
+                    .filter((h) => h.job_id === restoreModal.job_id && h.status === 'success')
+                    .map((h) => (
                       <MenuItem key={h.id} value={h.id}>
-                        {new Date(h.start_time + 'Z').toLocaleString()} [{h.backup_type ? h.backup_type.toUpperCase() : 'FULL'}]
+                        {new Date(h.start_time + 'Z').toLocaleString()} [{(h.backup_type || 'full').toUpperCase()}]
                       </MenuItem>
-                    ))
-                  }
+                    ))}
                 </Select>
               </FormControl>
 
-              { (restoreModal.backup_type === 'mysql' || restoreModal.backup_type === 'postgres') ? (
+              {restoreModal.backup_type === 'mysql' || restoreModal.backup_type === 'postgres' ? (
                 <>
-                  <Typography variant="body2" sx={{ color: 'secondary.main', fontWeight: 600 }}>
+                  <Typography variant="body2" color="secondary.main" sx={{ fontWeight: 600 }}>
                     Database Restore Parameters ({restoreModal.backup_type.toUpperCase()})
                   </Typography>
-                  <TextField
-                    label="DB Host"
-                    value={restoreForm.db_host}
-                    onChange={e => setRestoreForm({...restoreForm, db_host: e.target.value})}
-                    fullWidth
-                    required
-                  />
-                  <TextField
-                    label="DB Port"
-                    placeholder={restoreModal.backup_type === 'mysql' ? '3306' : '5432'}
-                    value={restoreForm.db_port}
-                    onChange={e => setRestoreForm({...restoreForm, db_port: e.target.value})}
-                    fullWidth
-                  />
-                  <TextField
-                    label="DB Username"
-                    value={restoreForm.db_user}
-                    onChange={e => setRestoreForm({...restoreForm, db_user: e.target.value})}
-                    fullWidth
-                    required
-                  />
-                  <TextField
-                    label="DB Password"
-                    type="password"
-                    value={restoreForm.db_password}
-                    onChange={e => setRestoreForm({...restoreForm, db_password: e.target.value})}
-                    fullWidth
-                  />
-                  <TextField
-                    label="Target Database Name"
-                    value={restoreForm.db_database}
-                    onChange={e => setRestoreForm({...restoreForm, db_database: e.target.value})}
-                    fullWidth
-                    required
-                    helperText="Specify the database you want to import this dump into."
-                  />
+                  <TextField label="DB Host" size="small" value={restoreForm.db_host} onChange={(e) => setRestoreForm({ ...restoreForm, db_host: e.target.value })} fullWidth required />
+                  <TextField label="DB Port" size="small" value={restoreForm.db_port} onChange={(e) => setRestoreForm({ ...restoreForm, db_port: e.target.value })} fullWidth />
+                  <TextField label="DB Username" size="small" value={restoreForm.db_user} onChange={(e) => setRestoreForm({ ...restoreForm, db_user: e.target.value })} fullWidth required />
+                  <TextField label="DB Password" type="password" size="small" value={restoreForm.db_password} onChange={(e) => setRestoreForm({ ...restoreForm, db_password: e.target.value })} fullWidth helperText="Keep ******** to use stored password." />
+                  <TextField label="Target Database Name" size="small" value={restoreForm.db_database} onChange={(e) => setRestoreForm({ ...restoreForm, db_database: e.target.value })} fullWidth required />
                 </>
               ) : (
                 <>
-                  <Typography variant="body2" sx={{ color: 'primary.main', fontWeight: 600 }}>
-                    File System Restore Parameters ({restoreModal.backup_type.toUpperCase()})
-                  </Typography>
                   <TextField
                     label="Restore Directory (Optional)"
+                    size="small"
                     value={restoreForm.restore_dir}
-                    onChange={e => setRestoreForm({...restoreForm, restore_dir: e.target.value})}
+                    onChange={(e) => setRestoreForm({ ...restoreForm, restore_dir: e.target.value })}
                     placeholder="e.g. /opt/aegissight-restore"
                     fullWidth
-                    helperText="Leave blank to overwrite files in their original locations."
+                    helperText="Leave blank to restore to / (original locations)."
                   />
                   <TextField
-                    label="Specific Paths to Restore (Optional)"
+                    label="Specific Relative Paths (Optional)"
+                    size="small"
                     value={restoreForm.target_paths}
-                    onChange={e => setRestoreForm({...restoreForm, target_paths: e.target.value})}
-                    placeholder="e.g. var/www/html/index.php, etc/nginx"
+                    onChange={(e) => setRestoreForm({ ...restoreForm, target_paths: e.target.value })}
+                    placeholder="e.g. var/www/html/index.php"
                     fullWidth
-                    helperText="Comma separated. Note: paths in tar archives typically do not have a leading slash."
+                    helperText="Comma separated archive member paths without leading /."
                   />
                 </>
               )}
             </Box>
           )}
         </DialogContent>
-        <DialogActions sx={{ p: 2.5 }}>
-          <Button onClick={() => setRestoreModal(null)} color="inherit">
-            Cancel
-          </Button>
-          <Button onClick={handleRestoreSubmit} variant="contained" color="primary">
-            Trigger Restore
-          </Button>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button onClick={() => setRestoreModal(null)} color="inherit">Cancel</Button>
+          <Button onClick={handleRestoreSubmit} variant="contained" color="primary">Trigger Restore</Button>
         </DialogActions>
       </Dialog>
 
-      {/* Rename Dialog Modal */}
-      <Dialog 
-        open={renameOpen} 
-        onClose={() => setRenameOpen(false)}
-        PaperProps={{
-          sx: {
-            border: `1px solid ${theme.palette.mode === 'dark' ? 'rgba(69, 162, 158, 0.2)' : 'rgba(0, 0, 0, 0.08)'}`,
-            bgcolor: 'background.paper',
-            borderRadius: 3,
-            minWidth: 320
-          }
-        }}
-      >
-        <DialogTitle sx={{ fontWeight: 700, fontFamily: "'Outfit', sans-serif" }}>
-          Rename Server Agent
-        </DialogTitle>
-        <DialogContent>
-          <Box component="form" onSubmit={handleRenameSubmit} sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, pt: 1 }}>
-            <TextField
-              label="Friendly Display Name"
-              value={newName}
-              onChange={e => setNewName(e.target.value)}
-              placeholder="e.g. Production Database Server"
-              fullWidth
-              autoFocus
-              required
-            />
-          </Box>
-        </DialogContent>
-        <DialogActions sx={{ p: 2.5 }}>
-          <Button onClick={() => setRenameOpen(false)} color="inherit">
-            Cancel
-          </Button>
-          <Button onClick={handleRenameSubmit} variant="contained" color="primary">
-            Save Name
-          </Button>
-        </DialogActions>
-      </Dialog>
-
-      {/* Schedule Backup Job Dialog Modal */}
-      <Dialog 
-        open={jobOpen} 
-        onClose={() => setJobOpen(false)}
-        PaperProps={{
-          sx: {
-            border: `1px solid ${theme.palette.mode === 'dark' ? 'rgba(69, 162, 158, 0.2)' : 'rgba(0, 0, 0, 0.08)'}`,
-            bgcolor: 'background.paper',
-            borderRadius: 3,
-            minWidth: 450
-          }
-        }}
-      >
-        <DialogTitle sx={{ fontWeight: 700, fontFamily: "'Outfit', sans-serif" }}>
-          Schedule Backup Job
-        </DialogTitle>
+      {/* Schedule Backup Job Modal */}
+      <Dialog open={jobOpen} onClose={() => setJobOpen(false)} fullScreen={fullScreenDialog} fullWidth maxWidth="sm">
+        <DialogTitle sx={{ fontWeight: 700 }}>{jobForm.id ? 'Edit Backup Job' : 'Schedule Backup Job'}</DialogTitle>
         <DialogContent>
           {destinations.length === 0 ? (
             <Alert severity="warning" sx={{ mt: 1 }}>
-              No storage destinations available. Please configure a destination in the 'Destinations' settings tab first.
+              No storage destinations configured. Add a destination first.
             </Alert>
           ) : (
-            <Box component="form" onSubmit={handleJobSubmit} sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, pt: 1 }}>
+            <Box component="form" onSubmit={handleJobSubmit} sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 1 }}>
+              <TextField label="Job Name" size="small" value={jobForm.name} onChange={(e) => setJobForm({ ...jobForm, name: e.target.value })} fullWidth required />
               <TextField
-                label="Job Name"
-                value={jobForm.name}
-                onChange={e => setJobForm({ ...jobForm, name: e.target.value })}
-                placeholder="e.g. Daily Backup"
-                fullWidth
-                required
-              />
-
-              <TextField
-                label="Retention Period (Days) - Optional"
+                label="Retention Period (Days)"
                 type="number"
+                size="small"
+                inputProps={{ min: 0 }}
                 value={jobForm.retention_days}
-                onChange={e => setJobForm({ ...jobForm, retention_days: e.target.value })}
-                placeholder="e.g. 30"
+                onChange={(e) => setJobForm({ ...jobForm, retention_days: e.target.value })}
                 fullWidth
-                helperText="Backups older than this will be automatically deleted. Leave as 0 or empty for unlimited."
+                helperText="0 = keep indefinitely."
               />
-
-              <FormControl fullWidth>
-                <InputLabel id="dest-select-label">Target Storage Destination</InputLabel>
-                <Select
-                  labelId="dest-select-label"
-                  label="Target Storage Destination"
-                  value={jobForm.destination_id}
-                  onChange={e => setJobForm({ ...jobForm, destination_id: e.target.value })}
-                  required
-                >
-                  {destinations.map(d => (
-                    <MenuItem key={d.id} value={d.id}>
-                      {d.name} [{d.type.toUpperCase()}]
-                    </MenuItem>
+              <FormControl fullWidth size="small">
+                <InputLabel id="modal-dest-label">Target Destination</InputLabel>
+                <Select labelId="modal-dest-label" label="Target Destination" value={jobForm.destination_id} onChange={(e) => setJobForm({ ...jobForm, destination_id: e.target.value })}>
+                  {destinations.map((d) => (
+                    <MenuItem key={d.id} value={d.id}>{d.name} [{d.type.toUpperCase()}]</MenuItem>
                   ))}
                 </Select>
               </FormControl>
-
-              <FormControl fullWidth>
-                <InputLabel id="type-select-label">Backup Type</InputLabel>
-                <Select
-                  labelId="type-select-label"
-                  label="Backup Type"
-                  value={jobForm.backup_type}
-                  onChange={e => setJobForm({ ...jobForm, backup_type: e.target.value })}
-                  required
-                >
+              <FormControl fullWidth size="small">
+                <InputLabel id="modal-type-label">Backup Type</InputLabel>
+                <Select labelId="modal-type-label" label="Backup Type" value={jobForm.backup_type} onChange={(e) => setJobForm({ ...jobForm, backup_type: e.target.value })}>
                   <MenuItem value="full">Full Archive (Files/Folders)</MenuItem>
                   <MenuItem value="incremental">Incremental (Files/Folders)</MenuItem>
                   <MenuItem value="mysql">MySQL Database Dump</MenuItem>
@@ -1312,75 +1069,24 @@ export default function AgentDetails() {
                 </Select>
               </FormControl>
 
-              { (jobForm.backup_type === 'mysql' || jobForm.backup_type === 'postgres') ? (
+              {jobForm.backup_type === 'mysql' || jobForm.backup_type === 'postgres' ? (
                 <>
-                  <TextField
-                    label="DB Host"
-                    fullWidth
-                    value={dbConfig.host}
-                    onChange={e => setDbConfig({...dbConfig, host: e.target.value})}
-                    required
-                  />
-                  <TextField
-                    label="DB Port"
-                    placeholder={jobForm.backup_type === 'mysql' ? '3306' : '5432'}
-                    fullWidth
-                    value={dbConfig.port}
-                    onChange={e => setDbConfig({...dbConfig, port: e.target.value})}
-                  />
-                  <TextField
-                    label="DB Username"
-                    fullWidth
-                    value={dbConfig.user}
-                    onChange={e => setDbConfig({...dbConfig, user: e.target.value})}
-                    required
-                  />
-                  <TextField
-                    label="DB Password"
-                    type="password"
-                    fullWidth
-                    value={dbConfig.password}
-                    onChange={e => setDbConfig({...dbConfig, password: e.target.value})}
-                  />
-                  <TextField
-                    label="Database Name"
-                    fullWidth
-                    value={dbConfig.database}
-                    onChange={e => setDbConfig({...dbConfig, database: e.target.value})}
-                    required
-                  />
+                  <TextField label="DB Host" size="small" fullWidth value={dbConfig.host} onChange={(e) => setDbConfig({ ...dbConfig, host: e.target.value })} required />
+                  <TextField label="DB Port" size="small" fullWidth value={dbConfig.port} onChange={(e) => setDbConfig({ ...dbConfig, port: e.target.value })} />
+                  <TextField label="DB Username" size="small" fullWidth value={dbConfig.user} onChange={(e) => setDbConfig({ ...dbConfig, user: e.target.value })} required />
+                  <TextField label="DB Password" type="password" size="small" fullWidth value={dbConfig.password} onChange={(e) => setDbConfig({ ...dbConfig, password: e.target.value })} helperText="Keep ******** to retain existing password." />
+                  <TextField label="Database Name" size="small" fullWidth value={dbConfig.database} onChange={(e) => setDbConfig({ ...dbConfig, database: e.target.value })} required />
                 </>
               ) : (
                 <>
-                  <TextField 
-                    label="Source Paths (JSON Array)" 
-                    fullWidth
-                    value={jobForm.source_paths} 
-                    onChange={e => setJobForm({...jobForm, source_paths: e.target.value})} 
-                    required 
-                    helperText="e.g. ['/'] for full server, or ['/var/www/html']"
-                    inputProps={{ style: { fontFamily: 'monospace' } }}
-                  />
-
-                  <TextField 
-                    label="Exclude Paths (JSON Array)" 
-                    fullWidth
-                    value={jobForm.exclude_paths} 
-                    onChange={e => setJobForm({...jobForm, exclude_paths: e.target.value})} 
-                    helperText="e.g. ['/proc', '/sys', '/dev', '/run', '/mnt', '/tmp']"
-                    inputProps={{ style: { fontFamily: 'monospace' } }}
-                  />
+                  <TextField label="Source Paths (JSON Array)" size="small" fullWidth value={jobForm.source_paths} onChange={(e) => setJobForm({ ...jobForm, source_paths: e.target.value })} required inputProps={{ style: { fontFamily: "'JetBrains Mono', monospace" } }} />
+                  <TextField label="Exclude Paths (JSON Array)" size="small" fullWidth value={jobForm.exclude_paths} onChange={(e) => setJobForm({ ...jobForm, exclude_paths: e.target.value })} inputProps={{ style: { fontFamily: "'JetBrains Mono', monospace" } }} />
                 </>
               )}
 
-              <FormControl fullWidth>
-                <InputLabel id="freq-select-label">Schedule Frequency</InputLabel>
-                <Select
-                  labelId="freq-select-label"
-                  label="Schedule Frequency"
-                  value={jobForm.schedule_type}
-                  onChange={e => setJobForm({ ...jobForm, schedule_type: e.target.value })}
-                >
+              <FormControl fullWidth size="small">
+                <InputLabel id="modal-freq-label">Schedule Frequency</InputLabel>
+                <Select labelId="modal-freq-label" label="Schedule Frequency" value={jobForm.schedule_type} onChange={(e) => setJobForm({ ...jobForm, schedule_type: e.target.value })}>
                   <MenuItem value="daily">Daily</MenuItem>
                   <MenuItem value="weekly">Weekly</MenuItem>
                   <MenuItem value="monthly">Monthly</MenuItem>
@@ -1389,26 +1095,13 @@ export default function AgentDetails() {
               </FormControl>
 
               {jobForm.schedule_type !== 'custom' && (
-                <TextField
-                  label="Start Time"
-                  type="time"
-                  fullWidth
-                  value={jobForm.start_time}
-                  onChange={e => setJobForm({ ...jobForm, start_time: e.target.value })}
-                  InputLabelProps={{ shrink: true }}
-                  inputProps={{ step: 300 }}
-                />
+                <TextField label="Start Time" type="time" size="small" fullWidth value={jobForm.start_time} onChange={(e) => setJobForm({ ...jobForm, start_time: e.target.value })} InputLabelProps={{ shrink: true }} />
               )}
 
               {jobForm.schedule_type === 'weekly' && (
-                <FormControl fullWidth>
-                  <InputLabel id="weekday-select-label">Day of Week</InputLabel>
-                  <Select
-                    labelId="weekday-select-label"
-                    label="Day of Week"
-                    value={jobForm.weekly_day}
-                    onChange={e => setJobForm({ ...jobForm, weekly_day: e.target.value })}
-                  >
+                <FormControl fullWidth size="small">
+                  <InputLabel id="modal-weekday-label">Day of Week</InputLabel>
+                  <Select labelId="modal-weekday-label" label="Day of Week" value={jobForm.weekly_day} onChange={(e) => setJobForm({ ...jobForm, weekly_day: e.target.value })}>
                     <MenuItem value="1">Monday</MenuItem>
                     <MenuItem value="2">Tuesday</MenuItem>
                     <MenuItem value="3">Wednesday</MenuItem>
@@ -1421,15 +1114,10 @@ export default function AgentDetails() {
               )}
 
               {jobForm.schedule_type === 'monthly' && (
-                <FormControl fullWidth>
-                  <InputLabel id="monthday-select-label">Day of Month</InputLabel>
-                  <Select
-                    labelId="monthday-select-label"
-                    label="Day of Month"
-                    value={jobForm.monthly_day}
-                    onChange={e => setJobForm({ ...jobForm, monthly_day: e.target.value })}
-                  >
-                    {Array.from({ length: 28 }, (_, i) => i + 1).map(day => (
+                <FormControl fullWidth size="small">
+                  <InputLabel id="modal-monthday-label">Day of Month</InputLabel>
+                  <Select labelId="modal-monthday-label" label="Day of Month" value={jobForm.monthly_day} onChange={(e) => setJobForm({ ...jobForm, monthly_day: e.target.value })}>
+                    {Array.from({ length: 28 }, (_, i) => i + 1).map((day) => (
                       <MenuItem key={day} value={String(day)}>{day}</MenuItem>
                     ))}
                   </Select>
@@ -1437,67 +1125,64 @@ export default function AgentDetails() {
               )}
 
               {jobForm.schedule_type === 'custom' && (
-                <TextField
-                  label="Cron Schedule"
-                  value={jobForm.cron_schedule}
-                  onChange={e => setJobForm({ ...jobForm, cron_schedule: e.target.value })}
-                  placeholder="e.g. 0 2 * * *"
-                  helperText="Standard cron syntax: minute hour day-of-month month day-of-week"
-                  fullWidth
-                  required
-                />
+                <TextField label="Cron Schedule" size="small" value={jobForm.cron_schedule} onChange={(e) => setJobForm({ ...jobForm, cron_schedule: e.target.value })} fullWidth required />
               )}
             </Box>
           )}
         </DialogContent>
-        <DialogActions sx={{ p: 2.5 }}>
-          <Button onClick={() => setJobOpen(false)} color="inherit">
-            Cancel
-          </Button>
-          <Button 
-            onClick={handleJobSubmit} 
-            variant="contained" 
-            color="primary"
-            disabled={destinations.length === 0}
-          >
-            Schedule Job
-          </Button>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button onClick={() => setJobOpen(false)} color="inherit">Cancel</Button>
+          <Button onClick={handleJobSubmit} variant="contained" color="primary" disabled={destinations.length === 0}>Save Job</Button>
         </DialogActions>
       </Dialog>
 
-      {/* Delete Dialog Modal */}
-      <Dialog 
-        open={deleteOpen} 
-        onClose={() => setDeleteOpen(false)}
-        PaperProps={{
-          sx: {
-            border: `1px solid ${theme => theme.palette.mode === 'dark' ? 'rgba(244, 63, 94, 0.2)' : 'rgba(0, 0, 0, 0.08)'}`,
-            bgcolor: 'background.paper',
-            borderRadius: 3,
-            minWidth: 320
-          }
-        }}
-      >
-        <DialogTitle sx={{ fontWeight: 700, fontFamily: "'Outfit', sans-serif" }}>
-          Delete Server Agent
-        </DialogTitle>
+      {/* Rename Agent Modal */}
+      <Dialog open={renameOpen} onClose={() => setRenameOpen(false)} fullWidth maxWidth="xs">
+        <DialogTitle sx={{ fontWeight: 700 }}>Rename Server Agent</DialogTitle>
         <DialogContent>
-          <Typography variant="body2" sx={{ color: 'text.secondary', mt: 1 }}>
-            Are you sure you want to permanently delete this server agent (<strong>{id}</strong>) and all its scheduled backup jobs, history, downtime logs, and metrics?
-          </Typography>
-          <Typography variant="body2" color="error.main" sx={{ mt: 2, fontWeight: 600 }}>
-            This action is irreversible.
-          </Typography>
+          <Box component="form" onSubmit={handleRenameSubmit} sx={{ pt: 1 }}>
+            <TextField label="Friendly Display Name" size="small" value={newName} onChange={(e) => setNewName(e.target.value)} fullWidth autoFocus required />
+          </Box>
         </DialogContent>
-        <DialogActions sx={{ p: 2.5 }}>
-          <Button onClick={() => setDeleteOpen(false)} color="inherit">
-            Cancel
-          </Button>
-          <Button onClick={handleDeleteSubmit} variant="contained" color="error">
-            Delete Permanently
-          </Button>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button onClick={() => setRenameOpen(false)} color="inherit">Cancel</Button>
+          <Button onClick={handleRenameSubmit} variant="contained" color="primary">Save</Button>
         </DialogActions>
       </Dialog>
+
+      {/* Delete Server Modal */}
+      <Dialog open={deleteOpen} onClose={() => setDeleteOpen(false)} fullWidth maxWidth="xs">
+        <DialogTitle sx={{ fontWeight: 700 }}>Delete Server Agent</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary">
+            Permanently delete server <strong>{id}</strong> and all scheduled jobs and metrics?
+          </Typography>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button onClick={() => setDeleteOpen(false)} color="inherit">Cancel</Button>
+          <Button onClick={handleDeleteSubmit} variant="contained" color="error">Delete</Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Delete Job Modal */}
+      <Dialog open={Boolean(deleteJobTarget)} onClose={() => setDeleteJobTarget(null)} fullWidth maxWidth="xs">
+        <DialogTitle sx={{ fontWeight: 700 }}>Delete Backup Job</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary">
+            Permanently delete scheduled job <strong>{deleteJobTarget?.name}</strong>?
+          </Typography>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button onClick={() => setDeleteJobTarget(null)} color="inherit">Cancel</Button>
+          <Button onClick={handleDeleteJobConfirm} variant="contained" color="error">Delete</Button>
+        </DialogActions>
+      </Dialog>
+
+      <Snackbar open={toast.open} autoHideDuration={5000} onClose={() => setToast({ ...toast, open: false })}>
+        <Alert onClose={() => setToast({ ...toast, open: false })} severity={toast.severity} sx={{ width: '100%' }}>
+          {toast.message}
+        </Alert>
+      </Snackbar>
     </Box>
   );
 }

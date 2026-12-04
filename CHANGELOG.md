@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.7.0] - 2026-12-04
+
+### Security & Hardening
+- **0 Vulnerabilities Across All Packages**: Updated dependencies and lockfiles in `master-app/backend`, `master-app/frontend`, and `agent-app` (upgrading `nodemailer`, `compression`, `axios`, `basic-ftp`, `react-router`, `vite`, and applying npm overrides for `fast-xml-parser` and `ws`; removed unused `archiver`).
+- **Encrypted Alert & Database Job Secrets**: Encrypted `notification_smtp_pass`, `notification_telegram_bot_token`, and MySQL/PostgreSQL job passwords at rest with AES-256-GCM while maintaining backward compatibility for legacy rows, redacting secret values in dashboard API responses, and resolving masked `********` values safely on test/update/restore actions.
+- **SSRF & Privilege Escalation Controls**: Added `requireAdmin` and `strictLimiter` across all sensitive endpoints (`/api/users`, `/api/settings`, `/api/settings/notifications/*`, `/api/update/status`, `/api/update/backups`, `/api/agents/:id/rename`, `/api/jobs`, `/api/destinations`), enforced single-row HMAC-SHA256 agent token lookup, blocked horizontal agent cross-reads, and validated custom S3 endpoints against cloud metadata / link-local IP SSRF.
+- **Database, MySQL & Agent Execution Hardening**: Passed MySQL credentials via `MYSQL_PWD` environment variable instead of CLI flags, validated DB hosts/ports/users/databases and cron expressions, synchronized backup/restore child process streams with `spawn` error handling, added `--no-same-owner --no-same-permissions` on tar extraction, fixed S3 archive deletion key prefix (`backups/${archive}`), and enforced cross-job/agent ownership checks on WebSocket `agent:job_status` and `agent:restore_status`.
+- **Container, Proxy & Script Hardening**: Upgraded Dockerfiles to `node:22-alpine` and `nginx:stable-alpine`, removed `docker.sock` mount from `docker-compose.yml`, restored non-root `USER node` execution on backend, hardened Nginx CSP (removing `'unsafe-eval'`) and TLS ciphers, used safe `db.backup()` snapshots with `0600` file permissions, and restricted `.env` permissions in `install.sh` and `update.sh`.
+
+### UI / UX — Modern Material 3 + Glassmorphism & Mobile Responsiveness
+- **Responsive Navigation Shell**: Replaced the fixed sidebar drawer with a temporary slide-out mobile drawer on `<900px` screens, compact desktop navigation rail, one-tap Light/Dark toggle in the top bar, `Light / Dark / System` theme menu, and `/api/me` session verification.
+- **Material 3 + Glassmorphism Surface Refresh**: Redesigned theme surfaces (`ThemeContext.jsx`, `Login.jsx`, and all views) with translucent backdrop-blur glass cards, subtle specular hairline borders, crisp tabular density, compact KPI cards, and password visibility toggle on login.
+- **Mobile Card Layouts & MUI v9 Grid Fixes**: Migrated `<Grid item>` legacy props to MUI v9 `size={{ ... }}` grids and added responsive mobile card views (`useMediaQuery`) across `Dashboard`, `Agents`, `AgentDetails`, `Events`, `Destinations`, `Users`, and `Settings` for zero horizontal overflow on mobile viewports.
+
+### Testing & CI
+- **Automated Security & Unit Test Suites**: Added `master-app/backend/test/security.test.js` and `agent-app/test/backup.test.js` (`npm test` using `node --test`).
+- **ESLint Clean Build & CI Pipeline**: Resolved all 66 ESLint issues (`0` errors, `0` warnings) in `master-app/frontend`, added a `test-and-audit` CI job in `.github/workflows/release.yml`, and fixed the backend Docker build context in the release workflow.
+
 ## [0.6.0] - 2026-07-07
 
 ### Added

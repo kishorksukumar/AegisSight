@@ -56,6 +56,7 @@ if [ "$SKIP_BACKUP" = false ]; then
   fi
   
   if [ -f "$BACKUP_FILE" ] && [ -s "$BACKUP_FILE" ]; then
+    chmod 600 "$BACKUP_FILE"
     echo -e "${GREEN}✓ Database backed up to: ${BACKUP_FILE}${NC}"
   else
     echo -e "${YELLOW}⚠ No database file found to back up (may be first run or volume-based).${NC}"
@@ -99,6 +100,7 @@ if [ -f ".env" ] && [ -f ".env.example" ]; then
       echo -e "    ${CYAN}${v}${NC}"
       echo "$v" >> .env
     done
+    chmod 600 .env
     echo -e "${GREEN}✓ New variables appended to .env${NC}"
   else
     echo -e "${GREEN}✓ .env is up to date${NC}"

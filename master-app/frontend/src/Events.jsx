@@ -1,155 +1,284 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useState, useCallback } from 'react';
 import { apiFetch } from './api';
 import { io } from 'socket.io-client';
 import { formatDistanceToNow } from 'date-fns';
 import {
-  Box, Card, CardContent, Typography, Paper, Table, TableBody, TableCell,
-  TableContainer, TableHead, TableRow, Chip, useTheme, Button
+  Box, Card, CardContent, Typography, Chip, Table, TableBody,
+  TableCell, TableContainer, TableHead, TableRow, CircularProgress,
+  Paper, Grid, useTheme, useMediaQuery, Stack, Divider
 } from '@mui/material';
 import {
-  Warning as WarningIcon,
-  Autorenew as AutorenewIcon,
-  CheckCircle as CheckCircleIcon,
-  Error as ErrorIcon
+  EventNote as EventsIcon,
+  Warning as OutageIcon,
+  CheckCircle as ResolvedIcon
 } from '@mui/icons-material';
 
-const API_URL = window.location.origin + '/api';
+function formatDuration(startTime, endTime) {
+  if (!startTime) return 'N/A';
+  const start = new Date(startTime + 'Z');
+  const end = endTime ? new Date(endTime + 'Z') : new Date();
+  const diffSeconds = Math.max(0, Math.floor((end - start) / 1000));
+
+  if (diffSeconds < 60) return `${diffSeconds}s`;
+  const mins = Math.floor(diffSeconds / 60);
+  if (mins < 60) return `${mins}m ${diffSeconds % 60}s`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ${mins % 60}m`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ${hours % 24}h`;
+}
 
 export default function Events() {
-  const [downtimeEvents, setDowntimeEvents] = useState([]);
+  const [events, setEvents] = useState([]);
+  const [loading, setLoading] = useState(true);
   const theme = useTheme();
+  const isMobile = useMediaQuery(theme.breakpoints.down('md'));
 
-  const fetchDowntime = async () => {
+  const fetchEvents = useCallback(async (silent = false) => {
     try {
-      const res = await apiFetch(`${API_URL}/downtime`);
+      if (!silent) setLoading(true);
+      const res = await apiFetch('/api/downtime');
       if (res.ok) {
-        setDowntimeEvents(await res.json());
+        const data = await res.json();
+        if (Array.isArray(data)) setEvents(data);
       }
     } catch (err) {
-      console.error('Error fetching downtime events:', err);
+      console.error('Failed to fetch downtime events:', err);
+    } finally {
+      if (!silent) setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    fetchDowntime();
-    const socket = io({ withCredentials: true });
-    socket.on('dashboard:agents_updated', fetchDowntime);
-    return () => socket.disconnect();
   }, []);
 
-  function formatDowntimeDuration(start, end) {
-    const startTime = new Date(start + 'Z');
-    const endTime = end ? new Date(end + 'Z') : new Date();
-    const diffMs = endTime - startTime;
-    const diffSecs = Math.floor(diffMs / 1000);
-    if (diffSecs < 60) return `${diffSecs}s`;
-    const diffMins = Math.floor(diffSecs / 60);
-    if (diffMins < 60) return `${diffMins}m ${diffSecs % 60}s`;
-    const diffHours = Math.floor(diffMins / 60);
-    return `${diffHours}h ${diffMins % 60}m`;
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) fetchEvents();
+    });
+    const socket = io({ withCredentials: true });
+    socket.on('dashboard:agents_updated', () => fetchEvents(true));
+    return () => {
+      active = false;
+      socket.disconnect();
+    };
+  }, [fetchEvents]);
+
+  if (loading) {
+    return (
+      <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: 260, gap: 1.5 }}>
+        <CircularProgress size={30} />
+        <Typography variant="body2" color="text.secondary">
+          Loading system events...
+        </Typography>
+      </Box>
+    );
   }
 
+  const activeOutages = events.filter((e) => !e.end_time).length;
+  const resolvedOutages = events.length - activeOutages;
+
   return (
-    <Box sx={{ maxWidth: 1200, mx: 'auto' }}>
-      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3 }}>
-        <Typography variant="body1" sx={{ color: 'text.secondary' }}>
-          Real-time log of agent server downtime events, recovery states, and duration metrics.
+    <Box>
+      <Box sx={{ mb: 2.5 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700 }}>
+          System Outage Events
         </Typography>
-        <Button 
-          variant="outlined" 
-          onClick={fetchDowntime} 
-          startIcon={<AutorenewIcon />}
-          sx={{ borderColor: 'primary.main', color: 'primary.main' }}
-        >
-          Refresh
-        </Button>
+        <Typography variant="body2" color="text.secondary">
+          Historical log of server connectivity interruptions, recovery timestamps, and outage durations.
+        </Typography>
       </Box>
 
+      {/* Summary KPI Row */}
+      <Grid container spacing={2} sx={{ mb: 2.5 }}>
+        <Grid size={{ xs: 6, sm: 4 }}>
+          <Card>
+            <CardContent sx={{ p: 2, '&:last-child': { pb: 2 } }}>
+              <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600, display: 'block', mb: 0.5 }}>
+                Active Outages
+              </Typography>
+              <Typography variant="h4" sx={{ fontWeight: 800, color: activeOutages > 0 ? 'error.main' : 'success.main' }}>
+                {activeOutages}
+              </Typography>
+            </CardContent>
+          </Card>
+        </Grid>
+        <Grid size={{ xs: 6, sm: 4 }}>
+          <Card>
+            <CardContent sx={{ p: 2, '&:last-child': { pb: 2 } }}>
+              <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600, display: 'block', mb: 0.5 }}>
+                Resolved
+              </Typography>
+              <Typography variant="h4" sx={{ fontWeight: 800, color: 'text.primary' }}>
+                {resolvedOutages}
+              </Typography>
+            </CardContent>
+          </Card>
+        </Grid>
+        <Grid size={{ xs: 12, sm: 4 }}>
+          <Card>
+            <CardContent sx={{ p: 2, '&:last-child': { pb: 2 } }}>
+              <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600, display: 'block', mb: 0.5 }}>
+                Total Events
+              </Typography>
+              <Typography variant="h4" sx={{ fontWeight: 800, color: 'primary.main' }}>
+                {events.length}
+              </Typography>
+            </CardContent>
+          </Card>
+        </Grid>
+      </Grid>
+
       <Card>
-        <CardContent sx={{ p: 3 }}>
-          <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
-            <Table>
-              <TableHead>
-                <TableRow>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Server Agent</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Outage Triggered</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Resolved At</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Total Downtime</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Current Status</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {downtimeEvents.map(event => (
-                  <TableRow key={event.id} hover>
-                    <TableCell sx={{ py: 2 }}>
-                      <Typography variant="body2" sx={{ fontWeight: 600, color: 'primary.main' }}>
-                        {event.agent_name || event.agent_hostname || 'Enrolled Agent'}
-                      </Typography>
-                      <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block' }}>
-                        ID: {event.agent_id}
-                      </Typography>
-                    </TableCell>
-                    <TableCell>
-                      <Typography variant="body2">
-                        {new Date(event.start_time + 'Z').toLocaleString()}
-                      </Typography>
-                      <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                        ({formatDistanceToNow(new Date(event.start_time + 'Z'), { addSuffix: true })})
-                      </Typography>
-                    </TableCell>
-                    <TableCell>
-                      {event.end_time ? (
-                        <>
-                          <Typography variant="body2">
-                            {new Date(event.end_time + 'Z').toLocaleString()}
-                          </Typography>
-                          <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                            ({formatDistanceToNow(new Date(event.end_time + 'Z'), { addSuffix: true })})
-                          </Typography>
-                        </>
-                      ) : (
-                        <Typography variant="body2" sx={{ color: 'error.main', fontWeight: 600 }}>
-                          Active Outage
+        <CardContent sx={{ p: { xs: 2, sm: 2.5 } }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
+            <EventsIcon color="primary" fontSize="small" />
+            <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+              Server Connectivity &amp; Downtime Log
+            </Typography>
+          </Box>
+
+          {events.length === 0 ? (
+            <Box sx={{ py: 5, textAlign: 'center', color: 'text.secondary' }}>
+              <ResolvedIcon sx={{ fontSize: 36, color: 'success.main', mb: 1, opacity: 0.85 }} />
+              <Typography variant="body1" sx={{ fontWeight: 600 }}>
+                No outage events logged
+              </Typography>
+              <Typography variant="caption" color="text.secondary">
+                All connected servers have maintained stable connectivity.
+              </Typography>
+            </Box>
+          ) : isMobile ? (
+            <Stack spacing={1.5}>
+              {events.map((ev) => {
+                const isActive = !ev.end_time;
+                return (
+                  <Paper
+                    key={ev.id}
+                    sx={{
+                      p: 1.75,
+                      borderRadius: 2.5,
+                      border: `1px solid ${theme.palette.divider}`,
+                      bgcolor: theme.palette.mode === 'dark' ? 'rgba(15,23,42,0.45)' : 'rgba(255,255,255,0.65)',
+                    }}
+                  >
+                    <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 1, mb: 1 }}>
+                      <Box sx={{ minWidth: 0 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 700 }} noWrap>
+                          {ev.agent_name || ev.agent_hostname || ev.agent_id}
                         </Typography>
-                      )}
-                    </TableCell>
-                    <TableCell sx={{ fontWeight: 600, fontFamily: 'monospace' }}>
-                      {formatDowntimeDuration(event.start_time, event.end_time)}
-                    </TableCell>
-                    <TableCell>
-                      {event.end_time ? (
-                        <Chip 
-                          icon={<CheckCircleIcon sx={{ fontSize: '1rem !important' }} />}
-                          label="RESOLVED" 
-                          color="success" 
-                          variant="outlined"
-                          sx={{ fontWeight: 700, borderRadius: '4px' }}
-                        />
-                      ) : (
-                        <Chip 
-                          icon={<ErrorIcon sx={{ fontSize: '1rem !important' }} />}
-                          label="STILL OFFLINE" 
-                          color="error" 
-                          variant="outlined"
-                          sx={{ fontWeight: 700, borderRadius: '4px' }}
-                        />
-                      )}
-                    </TableCell>
-                  </TableRow>
-                ))}
-                {downtimeEvents.length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={5} align="center" sx={{ py: 6, color: 'text.secondary' }}>
-                      <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 1 }}>
-                        <WarningIcon sx={{ fontSize: 40, color: 'text.secondary', opacity: 0.5 }} />
-                        <Typography variant="body2">No server outage events recorded yet.</Typography>
+                        <Typography variant="caption" sx={{ fontFamily: "'JetBrains Mono', monospace", color: 'text.secondary' }}>
+                          {ev.agent_id}
+                        </Typography>
                       </Box>
-                    </TableCell>
+                      <Chip
+                        icon={isActive ? <OutageIcon sx={{ fontSize: '14px !important' }} /> : <ResolvedIcon sx={{ fontSize: '14px !important' }} />}
+                        label={isActive ? 'ACTIVE' : 'RESOLVED'}
+                        color={isActive ? 'error' : 'success'}
+                        size="small"
+                        variant="outlined"
+                      />
+                    </Box>
+
+                    <Divider sx={{ my: 1 }} />
+
+                    <Grid container spacing={1}>
+                      <Grid size={{ xs: 6 }}>
+                        <Typography variant="caption" color="text.secondary" display="block">
+                          Started
+                        </Typography>
+                        <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                          {formatDistanceToNow(new Date(ev.start_time + 'Z'), { addSuffix: true })}
+                        </Typography>
+                      </Grid>
+                      <Grid size={{ xs: 6 }}>
+                        <Typography variant="caption" color="text.secondary" display="block">
+                          Duration
+                        </Typography>
+                        <Typography variant="caption" sx={{ fontWeight: 700, fontFamily: "'JetBrains Mono', monospace" }}>
+                          {formatDuration(ev.start_time, ev.end_time)}
+                        </Typography>
+                      </Grid>
+                      <Grid size={{ xs: 12 }}>
+                        <Typography variant="caption" color="text.secondary" display="block">
+                          Recovered
+                        </Typography>
+                        <Typography variant="caption" sx={{ fontWeight: 500 }}>
+                          {ev.end_time ? new Date(ev.end_time + 'Z').toLocaleString() : 'Waiting for reconnection'}
+                        </Typography>
+                      </Grid>
+                    </Grid>
+                  </Paper>
+                );
+              })}
+            </Stack>
+          ) : (
+            <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
+              <Table size="small">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Server Name &amp; ID</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell>Downtime Started</TableCell>
+                    <TableCell>Recovered At</TableCell>
+                    <TableCell>Duration</TableCell>
                   </TableRow>
-                )}
-              </TableBody>
-            </Table>
-          </TableContainer>
+                </TableHead>
+                <TableBody>
+                  {events.map((ev) => {
+                    const isActive = !ev.end_time;
+                    return (
+                      <TableRow key={ev.id} hover>
+                        <TableCell>
+                          <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                            {ev.agent_name || ev.agent_hostname || ev.agent_id}
+                          </Typography>
+                          <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                            {ev.agent_id}
+                          </Typography>
+                        </TableCell>
+                        <TableCell>
+                          <Chip
+                            icon={isActive ? <OutageIcon sx={{ fontSize: '14px !important' }} /> : <ResolvedIcon sx={{ fontSize: '14px !important' }} />}
+                            label={isActive ? 'ACTIVE OUTAGE' : 'RESOLVED'}
+                            color={isActive ? 'error' : 'success'}
+                            size="small"
+                            variant="outlined"
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <Typography variant="body2">{new Date(ev.start_time + 'Z').toLocaleString()}</Typography>
+                          <Typography variant="caption" color="text.secondary">
+                            {formatDistanceToNow(new Date(ev.start_time + 'Z'), { addSuffix: true })}
+                          </Typography>
+                        </TableCell>
+                        <TableCell>
+                          {ev.end_time ? (
+                            <>
+                              <Typography variant="body2">{new Date(ev.end_time + 'Z').toLocaleString()}</Typography>
+                              <Typography variant="caption" color="text.secondary">
+                                {formatDistanceToNow(new Date(ev.end_time + 'Z'), { addSuffix: true })}
+                              </Typography>
+                            </>
+                          ) : (
+                            <Typography variant="body2" color="error.main" sx={{ fontWeight: 600 }}>
+                              Waiting for connection...
+                            </Typography>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          <Chip
+                            label={formatDuration(ev.start_time, ev.end_time)}
+                            size="small"
+                            variant="outlined"
+                            sx={{ fontFamily: "'JetBrains Mono', monospace" }}
+                          />
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
         </CardContent>
       </Card>
     </Box>

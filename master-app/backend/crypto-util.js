@@ -5,24 +5,48 @@ const path = require('path');
 
 const GCM_ALGORITHM = 'aes-256-gcm';
 const CBC_ALGORITHM = 'aes-256-cbc';
-const ENV_PATH = path.join(__dirname, '.env');
+const DATA_DIR = path.join(__dirname, 'data');
+const KEY_FILE_PATH = path.join(DATA_DIR, '.encryption_key');
+const HEX_KEY_RE = /^[0-9a-fA-F]{64}$/;
 
-// Ensure ENCRYPTION_KEY exists
-let keyHex = process.env.ENCRYPTION_KEY;
-
-if (!keyHex || keyHex.length !== 64) {
-  const newKey = crypto.randomBytes(32).toString('hex');
-  if (fs.existsSync(ENV_PATH)) {
-    fs.appendFileSync(ENV_PATH, `\nENCRYPTION_KEY=${newKey}\n`);
-  } else {
-    fs.writeFileSync(ENV_PATH, `ENCRYPTION_KEY=${newKey}\n`);
+function loadOrCreateEncryptionKey() {
+  const envKey = process.env.ENCRYPTION_KEY;
+  if (envKey && envKey.trim() !== '') {
+    const trimmed = envKey.trim();
+    if (!HEX_KEY_RE.test(trimmed)) {
+      throw new Error('FATAL: ENCRYPTION_KEY must be a 64-character hexadecimal string (32 bytes).');
+    }
+    return trimmed;
   }
-  keyHex = newKey;
-  process.env.ENCRYPTION_KEY = keyHex; // Set for current run
-  console.log('⚠️ Generated new ENCRYPTION_KEY in .env. Please back this up securely!');
+
+  // Persist generated fallback key inside the /app/data volume so container recreates do not lose it
+  if (fs.existsSync(KEY_FILE_PATH)) {
+    const fileKey = fs.readFileSync(KEY_FILE_PATH, 'utf8').trim();
+    if (HEX_KEY_RE.test(fileKey)) {
+      try { fs.chmodSync(KEY_FILE_PATH, 0o600); } catch (_) {}
+      process.env.ENCRYPTION_KEY = fileKey;
+      return fileKey;
+    }
+  }
+
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  }
+  const newKey = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(KEY_FILE_PATH, `${newKey}\n`, { mode: 0o600 });
+  process.env.ENCRYPTION_KEY = newKey;
+  console.warn('⚠️ Generated persistent ENCRYPTION_KEY in data/.encryption_key. Set ENCRYPTION_KEY in .env and back it up securely!');
+  return newKey;
 }
 
-const key = Buffer.from(keyHex, 'hex');
+const key = Buffer.from(loadOrCreateEncryptionKey(), 'hex');
+
+function isEncryptedPayload(text) {
+  if (!text || typeof text !== 'string') return false;
+  if (text.startsWith('gcm:') || text.startsWith('cbc:')) return true;
+  const parts = text.split(':');
+  return parts.length === 2 && /^[0-9a-fA-F]{32}$/.test(parts[0]) && /^[0-9a-fA-F]+$/.test(parts[1]);
+}
 
 function encrypt(text) {
   if (!text) return text;
@@ -37,7 +61,7 @@ function encrypt(text) {
 
 function decrypt(text) {
   if (!text || typeof text !== 'string') return text;
-  
+
   try {
     if (text.startsWith('gcm:')) {
       const parts = text.split(':');
@@ -45,16 +69,22 @@ function decrypt(text) {
       const iv = Buffer.from(parts[1], 'hex');
       const authTag = Buffer.from(parts[2], 'hex');
       const encryptedText = Buffer.from(parts[3], 'hex');
-      
-      const decipher = crypto.createDecipheriv(GCM_ALGORITHM, key, iv);
+      if (iv.length !== 12 || authTag.length !== 16) {
+        throw new Error('Invalid GCM IV or authentication tag length');
+      }
+
+      const decipher = crypto.createDecipheriv(GCM_ALGORITHM, key, iv, { authTagLength: 16 });
       decipher.setAuthTag(authTag);
       let decrypted = decipher.update(encryptedText);
       decrypted = Buffer.concat([decrypted, decipher.final()]);
       return decrypted.toString();
     } else if (text.startsWith('cbc:')) {
       const parts = text.split(':');
+      if (parts.length !== 3) throw new Error('Invalid CBC payload');
       const iv = Buffer.from(parts[1], 'hex');
       const encryptedText = Buffer.from(parts[2], 'hex');
+      if (iv.length !== 16 || encryptedText.length === 0) throw new Error('Invalid CBC payload');
+      console.warn('[Security] Decrypting legacy AES-256-CBC secret; re-save secret to upgrade to AES-256-GCM.');
       const decipher = crypto.createDecipheriv(CBC_ALGORITHM, key, iv);
       let decrypted = decipher.update(encryptedText);
       decrypted = Buffer.concat([decrypted, decipher.final()]);
@@ -65,19 +95,32 @@ function decrypt(text) {
       if (textParts.length === 2 && textParts[0].length === 32) {
         const iv = Buffer.from(textParts[0], 'hex');
         const encryptedText = Buffer.from(textParts[1], 'hex');
+        if (iv.length !== 16 || encryptedText.length === 0) throw new Error('Invalid legacy CBC payload');
+        console.warn('[Security] Decrypting legacy CBC secret; re-save secret to upgrade to AES-256-GCM.');
         const decipher = crypto.createDecipheriv(CBC_ALGORITHM, key, iv);
         let decrypted = decipher.update(encryptedText);
         decrypted = Buffer.concat([decrypted, decipher.final()]);
         return decrypted.toString();
       }
     }
-  } catch(err) {
-    console.error("Encryption decode failed:", err.message);
+  } catch (err) {
+    console.error('Encryption decode failed:', err.message);
     return null; // Safe explicit failure
   }
-  
+
   // Do NOT return raw text — if it doesn't match a known encrypted format, treat it as a decryption failure
   return null;
 }
 
-module.exports = { encrypt, decrypt };
+/**
+ * Decrypts ciphertext payloads while permitting legacy plaintext values written before encryption was enforced.
+ */
+function decryptOrLegacy(text) {
+  if (!text || typeof text !== 'string') return text;
+  if (isEncryptedPayload(text)) {
+    return decrypt(text);
+  }
+  return text;
+}
+
+module.exports = { encrypt, decrypt, decryptOrLegacy, isEncryptedPayload };

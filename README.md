@@ -1,8 +1,14 @@
-# AegisSight v0.6.0
+# AegisSight v0.7.0
 
 > Secure, self-hosted offsite backup management platform with real-time agent monitoring.
 
 ---
+
+## What's New in v0.7
+
+- 🔒 **End-to-End Secret & Transport Hardening** — AES-256-GCM encryption for SMTP/Telegram credentials and MySQL/PostgreSQL job passwords, SSRF validation for custom S3 endpoints, strict CORS/session checks, `MYSQL_PWD` credential isolation, and `0` npm audit vulnerabilities across backend, frontend, and agent.
+- 📱 **Modern Material 3 + Glassmorphism & Full Mobile UI** — Responsive slide-out navigation drawer, quick Light/Dark/System theme switcher, compact frosted-glass cards, MUI v9 grid layout, and dedicated mobile card views for every fleet, history, event, destination, user, and snapshot table.
+- 🧪 **Automated Security Tests & Hardened Containers** — Node test suites for backend API/WebSocket security and agent backup validation (`npm test`), `node:22-alpine` + `nginx:stable-alpine` containers, non-root backend user, and zero-error ESLint/Vite CI verification.
 
 ## What's New in v0.6
 

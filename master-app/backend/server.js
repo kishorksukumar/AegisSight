@@ -1,66 +1,378 @@
 const express = require('express');
 const cors = require('cors');
 const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const dns = require('dns').promises;
+const net = require('net');
+const { spawnSync } = require('child_process');
 const { Server } = require('socket.io');
-const db = require('./database');
-const { S3Client, HeadBucketCommand } = require('@aws-sdk/client-s3');
-const { encrypt, decrypt } = require('./crypto-util');
-const { hashPassword, verifyPassword } = require('./auth-util');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const cookieParser = require('cookie-parser');
 const cookie = require('cookie');
 const morgan = require('morgan');
 const compression = require('compression');
-const { sendNotification, checkTelemetryAlerts, testSmtpSettings, testTelegramSettings } = require('./notification-util');
+const { S3Client, HeadBucketCommand } = require('@aws-sdk/client-s3');
 
+const db = require('./database');
+const { encrypt, decrypt, decryptOrLegacy, isEncryptedPayload } = require('./crypto-util');
+const {
+  hashPassword,
+  verifyPassword,
+  needsRehash,
+  hashAgentToken,
+  verifyAgentToken,
+} = require('./auth-util');
+const {
+  sendNotification,
+  checkTelemetryAlerts,
+  testSmtpSettings,
+  testTelegramSettings,
+} = require('./notification-util');
 
 const app = express();
-app.set('trust proxy', 1);
+// Trust Nginx on loopback and private Docker bridge subnets for accurate client IP rate-limiting/logging
+app.set('trust proxy', 'loopback, linklocal, uniquelocal');
 app.use(compression());
 app.use(helmet());
 app.use(cookieParser());
 app.use(morgan('combined'));
+
+const activeRestores = new Map();
+const REPO_OWNER = 'kishorksukumar';
+const REPO_NAME = 'AegisSight';
+const BACKUPS_DIR = path.join(__dirname, 'data', 'backups');
+const DB_PATH = path.join(__dirname, 'data', 'aegissight.sqlite');
+const ALLOWED_DEST_TYPES = new Set(['s3', 'ftp', 'sftp', 'scp']);
+const ALLOWED_JOB_TYPES = new Set(['full', 'incremental', 'mysql', 'postgres']);
+const ALLOWED_NOTIFICATION_KEYS = new Set([
+  'notification_smtp_host',
+  'notification_smtp_port',
+  'notification_smtp_user',
+  'notification_smtp_pass',
+  'notification_smtp_from',
+  'notification_smtp_to',
+  'notification_enabled_smtp',
+  'notification_telegram_bot_token',
+  'notification_telegram_chat_id',
+  'notification_enabled_telegram',
+  'notification_cpu_threshold',
+  'notification_ram_threshold',
+]);
+const SECRET_NOTIFICATION_KEYS = new Set([
+  'notification_smtp_pass',
+  'notification_telegram_bot_token',
+]);
+
+if (!fs.existsSync(BACKUPS_DIR)) {
+  fs.mkdirSync(BACKUPS_DIR, { recursive: true, mode: 0o700 });
+}
 
 function getSetting(key) {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
   return row ? row.value : null;
 }
 
-const checkCors = (origin, cb) => {
-  const domain = getSetting('domain');
-  const isIp = origin && /^(https?:\/\/)?(\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(origin);
-  if (!origin || isIp || !domain || domain === 'localhost' || origin.includes(domain) || origin.includes('localhost') || origin.includes('127.0.0.1')) {
-    cb(null, true);
+function setSetting(key, value) {
+  db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(key, value);
+}
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function isSafeArchiveName(name) {
+  return (
+    typeof name === 'string' &&
+    name.length > 0 &&
+    name.length <= 200 &&
+    path.basename(name) === name &&
+    !name.includes('..') &&
+    /^[a-zA-Z0-9 _.-]+$/.test(name)
+  );
+}
+
+function isValidCronExpression(expr) {
+  if (typeof expr !== 'string') return false;
+  const parts = expr.trim().split(/\s+/);
+  if (parts.length < 5 || parts.length > 6) return false;
+  const cronFieldRe = /^(\*|[0-9]+(-[0-9]+)?|[a-zA-Z]{3}(-[a-zA-Z]{3})?)(\/[0-9]+)?(,(\*|[0-9]+(-[0-9]+)?|[a-zA-Z]{3}(-[a-zA-Z]{3})?)(\/[0-9]+)?)*$/;
+  return parts.every((p) => cronFieldRe.test(p));
+}
+
+function isValidTimezone(tz) {
+  if (typeof tz !== 'string' || !tz.trim() || tz.length > 64) return false;
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz.trim() });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function isForbiddenMetadataIp(ip) {
+  if (!ip) return true;
+  const normalized = ip.toLowerCase();
+  if (normalized.startsWith('::ffff:')) {
+    return isForbiddenMetadataIp(normalized.slice(7));
+  }
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split('.').map(Number);
+    if (parts[0] === 0) return true; // 0.0.0.0/8 unspecified
+    if (parts[0] === 169 && parts[1] === 254) return true; // 169.254.0.0/16 cloud metadata / link-local
+    if (parts[0] === 100 && parts[1] === 100 && parts[2] === 100 && parts[3] === 200) return true; // Alibaba IMDS
+    return false;
+  }
+  if (net.isIPv6(normalized)) {
+    if (normalized === '::' || normalized === '0:0:0:0:0:0:0:0') return true;
+    if (normalized.startsWith('fe80:') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')) {
+      return true; // fe80::/10 link-local
+    }
+    if (normalized.startsWith('fd00:ec2::')) return true; // AWS IPv6 IMDS
+    return false;
+  }
+  return false;
+}
+
+function validateS3EndpointSyntax(endpointRaw) {
+  let endpoint = String(endpointRaw || '').trim();
+  if (!endpoint) return '';
+  if (endpoint.length > 512 || /[\r\n\0\s]/.test(endpoint)) {
+    throw new Error('Invalid S3 endpoint URL');
+  }
+  if (!/^https?:\/\//i.test(endpoint)) {
+    endpoint = `https://${endpoint}`;
+  }
+  let parsed;
+  try {
+    parsed = new URL(endpoint);
+  } catch (_) {
+    throw new Error('Invalid S3 endpoint URL');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('S3 endpoint must use http or https');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('S3 endpoint URL must not embed credentials');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata.aws.internal' ||
+    host.endsWith('.internal') && host.includes('metadata') ||
+    isForbiddenMetadataIp(host)
+  ) {
+    throw new Error('S3 endpoint host is not allowed');
+  }
+  return endpoint;
+}
+
+async function assertSafeS3EndpointAsync(endpointRaw) {
+  const normalized = validateS3EndpointSyntax(endpointRaw);
+  if (!normalized) return '';
+  const hostname = new URL(normalized).hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(hostname)) {
+    if (isForbiddenMetadataIp(hostname)) {
+      throw new Error('S3 endpoint IP is not allowed');
+    }
+    return normalized;
+  }
+  try {
+    const records = await dns.lookup(hostname, { all: true });
+    for (const rec of records) {
+      if (isForbiddenMetadataIp(rec.address)) {
+        throw new Error('S3 endpoint resolves to a restricted address');
+      }
+    }
+  } catch (err) {
+    if (err.message.includes('restricted')) throw err;
+  }
+  return normalized;
+}
+
+function validateSafeDbField(value, label) {
+  if (typeof value !== 'string') throw new Error(`Invalid DB ${label}`);
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128 || trimmed.startsWith('-') || /[\0\r\n\s]/.test(trimmed)) {
+    throw new Error(`Invalid DB ${label}`);
+  }
+  return trimmed;
+}
+
+function normalizeDbConfigInput(dbConfig, backupType, existingEncryptedJson = null) {
+  if (!isPlainObject(dbConfig)) {
+    throw new Error('Database details must be an object');
+  }
+  const host = validateSafeDbField(dbConfig.host || 'localhost', 'host');
+  const defaultPort = backupType === 'mysql' ? '3306' : '5432';
+  const portRaw =
+    dbConfig.port !== undefined && dbConfig.port !== null && String(dbConfig.port).trim() !== ''
+      ? String(dbConfig.port).trim()
+      : defaultPort;
+  const portNum = Number(portRaw);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new Error('Database port must be between 1 and 65535');
+  }
+  const user = validateSafeDbField(dbConfig.user || 'root', 'username');
+  const database = validateSafeDbField(dbConfig.database, 'database name');
+
+  let storedPassword = '';
+  const rawPass = typeof dbConfig.password === 'string' ? dbConfig.password : '';
+  if (rawPass.includes('\0')) {
+    throw new Error('Invalid DB password');
+  }
+  if (rawPass === '********' && existingEncryptedJson) {
+    try {
+      const prev = JSON.parse(existingEncryptedJson);
+      if (typeof prev.password === 'string' && prev.password) {
+        storedPassword = isEncryptedPayload(prev.password) ? prev.password : encrypt(prev.password);
+      }
+    } catch (_) {}
+  } else if (rawPass !== '' && rawPass !== '********') {
+    storedPassword = encrypt(rawPass);
+  }
+
+  return {
+    host,
+    port: String(portNum),
+    user,
+    password: storedPassword,
+    database,
+  };
+}
+
+function redactDbJobSourcePaths(backupType, rawSourcePaths) {
+  if (backupType !== 'mysql' && backupType !== 'postgres') {
+    return rawSourcePaths;
+  }
+  try {
+    const parsed = typeof rawSourcePaths === 'string' ? JSON.parse(rawSourcePaths) : rawSourcePaths;
+    if (!isPlainObject(parsed)) return rawSourcePaths;
+    const redacted = {
+      ...parsed,
+      password: parsed.password ? '********' : '',
+    };
+    return JSON.stringify(redacted);
+  } catch (_) {
+    return rawSourcePaths;
+  }
+}
+
+function decryptJobSourcePathsForAgent(backupType, rawSourcePaths) {
+  if (backupType !== 'mysql' && backupType !== 'postgres') {
+    return rawSourcePaths;
+  }
+  try {
+    const parsed = typeof rawSourcePaths === 'string' ? JSON.parse(rawSourcePaths) : rawSourcePaths;
+    if (!isPlainObject(parsed)) return rawSourcePaths;
+    return JSON.stringify({
+      ...parsed,
+      password: parsed.password ? (decryptOrLegacy(parsed.password) || '') : '',
+    });
+  } catch (_) {
+    return rawSourcePaths;
+  }
+}
+
+function redactHistoryRow(row) {
+  return {
+    ...row,
+    source_paths: redactDbJobSourcePaths(row.backup_type, row.source_paths),
+  };
+}
+
+function getRedactedDestinations() {
+  const raw = db.prepare('SELECT id, name, type, config FROM destinations').all();
+  return raw.map((d) => {
+    const rawConfig = decrypt(d.config);
+    let parsedConfig = {};
+    if (rawConfig) {
+      try {
+        parsedConfig = JSON.parse(rawConfig);
+        if (parsedConfig.secretAccessKey) parsedConfig.secretAccessKey = '********';
+        if (parsedConfig.password) parsedConfig.password = '********';
+      } catch (_) {}
+    }
+    return { ...d, config: parsedConfig };
+  });
+}
+
+function isOriginAllowed(origin, requestHost) {
+  if (!origin) return true; // Non-browser clients (agents, CLI)
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch (_) {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+
+  const hostname = parsed.hostname.toLowerCase();
+  const domain = (getSetting('domain') || '').toLowerCase();
+
+  if (domain && domain !== 'localhost') {
+    if (hostname === domain) return true;
+    if (process.env.NODE_ENV !== 'production' && (hostname === 'localhost' || hostname === '127.0.0.1')) {
+      return true;
+    }
+    return false;
+  }
+
+  // Bootstrap / IP-only / local dev mode: allow localhost or strict same-host origin
+  if (hostname === 'localhost' || hostname === '127.0.0.1') {
+    return true;
+  }
+  if (requestHost && parsed.host.toLowerCase() === String(requestHost).toLowerCase()) {
+    return true;
+  }
+  return false;
+}
+
+const corsOptionsDelegate = (req, cb) => {
+  if (isOriginAllowed(req.headers.origin, req.headers.host)) {
+    cb(null, { origin: true, credentials: true, methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'] });
   } else {
-    cb(new Error('Not allowed by CORS'));
+    cb(null, { origin: false });
   }
 };
 
-app.use(cors({ origin: checkCors, credentials: true }));
+app.use(cors(corsOptionsDelegate));
 app.use(express.json({ limit: '100kb' }));
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: {
-    origin: checkCors,
-    methods: ["GET", "POST"],
-    credentials: true
-  }
+  cors: corsOptionsDelegate,
+  allowRequest: (req, cb) => {
+    cb(null, isOriginAllowed(req.headers.origin, req.headers.host));
+  },
 });
 
-const crypto = require('crypto');
-const activeRestores = new Map();
+// Periodically purge expired sessions so stale rows do not accumulate
+setInterval(() => {
+  try {
+    db.prepare("DELETE FROM sessions WHERE created_at <= datetime('now', '-24 hours')").run();
+  } catch (_) {}
+}, 60 * 60 * 1000).unref();
+
+function isHttpsRequest(req) {
+  return Boolean(
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    getSetting('ssl_enabled') === 'true'
+  );
+}
 
 function requireAdmin(req, res, next) {
   if (req.user && req.user.role === 'admin') {
     next();
   } else {
-    res.status(403).json({ error: 'Forbidden: Admin access required' });
+    res.status(403).json({ error: 'Forbidden: Admin privileges required' });
   }
 }
-
-// Password hashing consolidated in auth-util.js
 
 // Rate limiter for login — 10 attempts per 15 minutes per IP
 const loginLimiter = rateLimit({
@@ -68,42 +380,57 @@ const loginLimiter = rateLimit({
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many login attempts. Please try again later.' }
+  message: { error: 'Too many login attempts. Please try again in 15 minutes.' },
 });
 
-// General API rate limiter
+// General API rate limiter — 150 requests per minute per IP
 const generalLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 150,
   standardHeaders: true,
   legacyHeaders: false,
+  message: { error: 'Too many requests. Please slow down.' },
 });
-app.use('/api/', generalLimiter);
 
-// Strict limiter for state-mutating endpoints
+// Stricter rate limiter for state-mutating & sensitive admin operations
 const strictLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 20,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: 'Too many requests. Please slow down.' }
+  message: { error: 'Rate limit exceeded for sensitive operations. Try again shortly.' },
 });
 
+app.use('/api/', generalLimiter);
+
 app.post('/api/login', loginLimiter, (req, res) => {
-  const { username, password } = req.body;
-  
-  const user = db.prepare('SELECT id, password_hash, username, role FROM users WHERE username = ?').get(username || 'admin');
+  const { username, password } = req.body || {};
+  if (typeof username !== 'string' || !username.trim() || typeof password !== 'string' || !password) {
+    return res.status(400).json({ error: 'Username and password are required' });
+  }
+  if (password.length > 1024) {
+    return res.status(401).json({ error: 'Invalid credentials' });
+  }
+
+  const user = db.prepare('SELECT id, password_hash, username, role FROM users WHERE username = ?').get(username.trim());
   if (user && verifyPassword(password, user.password_hash)) {
+    if (needsRehash(user.password_hash)) {
+      try {
+        db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(password), user.id);
+      } catch (_) {}
+    }
+
     const sessionId = crypto.randomUUID();
     db.prepare('INSERT INTO sessions (id, user_id) VALUES (?, ?)').run(sessionId, user.id);
-    
+
     res.cookie('aegissight_session', sessionId, {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
+      secure: isHttpsRequest(req),
       sameSite: 'strict',
-      maxAge: 24 * 60 * 60 * 1000 // 1 day
+      maxAge: 24 * 60 * 60 * 1000, // 1 day
     });
-    res.json({ success: true, username: user.username, role: user.role });
+
+    res.json({ username: user.username, role: user.role });
   } else {
     res.status(401).json({ error: 'Invalid credentials' });
   }
@@ -111,109 +438,111 @@ app.post('/api/login', loginLimiter, (req, res) => {
 
 app.post('/api/logout', (req, res) => {
   const sessionId = req.cookies?.aegissight_session;
-  if (sessionId) {
+  if (sessionId && typeof sessionId === 'string') {
     db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
-    res.clearCookie('aegissight_session');
+    res.clearCookie('aegissight_session', {
+      httpOnly: true,
+      secure: isHttpsRequest(req),
+      sameSite: 'strict',
+    });
   }
   res.json({ success: true });
 });
 
 function verifyToken(req, res, next) {
-  // Only /api/login and /api/install.sh are truly public
-  const openPaths = ['/api/login', '/api/install.sh'];
-  if (openPaths.includes(req.path)) {
+  if (req.path === '/api/login' || req.path === '/api/logout' || req.path === '/api/install.sh') {
     return next();
   }
+
   let token = req.cookies?.aegissight_session;
   let isAgent = false;
-  
+
   const authHeader = req.headers.authorization;
   if (!token && authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.split(' ')[1];
+    token = authHeader.slice(7).trim();
     isAgent = true;
   }
 
-  if (!token) {
+  if (!token || typeof token !== 'string') {
     return res.status(401).json({ error: 'Unauthorized' });
   }
-  
+
   if (!isAgent) {
     // 1. Dashboard User Authentication — with 24h expiry check
     const session = db.prepare(
       "SELECT user_id FROM sessions WHERE id = ? AND created_at > datetime('now', '-24 hours')"
     ).get(token);
+
     if (session) {
       const user = db.prepare('SELECT id, username, role FROM users WHERE id = ?').get(session.user_id);
       if (user) {
         req.user = user;
+        req.isAgent = false;
         return next();
       }
     }
-    // Invalid or expired session, clear cookie
+
     db.prepare('DELETE FROM sessions WHERE id = ?').run(token);
-    res.clearCookie('aegissight_session');
+    res.clearCookie('aegissight_session', {
+      httpOnly: true,
+      secure: isHttpsRequest(req),
+      sameSite: 'strict',
+    });
     return res.status(401).json({ error: 'Unauthorized Session' });
   }
 
-  // 2. Agent Authentication (Scoped Fallback)
-  // Agents are only allowed to access specific routes: 
-  // - Their own details: /api/agents/:id
-  // - Their assigned jobs: /api/agents/:id/jobs
-  // - Global job list (GET only): /api/jobs (legacy support for some agent versions)
-  // - Bundle downloads: /api/agent-bundle.js, /api/backup-bundle.js
-  
-  const agentPathMatch = req.path.match(/^\/api\/agents\/([^\/]+)/);
+  // 2. Agent Authentication (Strictly Scoped + Single-Row Lookup; GET only)
+  const agentPathMatch = req.path.match(/^\/api\/agents\/([^\/]+)(?:\/jobs)?$/);
   const isAgentBundle = req.path === '/api/agent-bundle.js' || req.path === '/api/backup-bundle.js';
-  const isGlobalJobsGet = req.path === '/api/jobs' && req.method === 'GET';
-  
-  if (agentPathMatch || isAgentBundle || isGlobalJobsGet) {
-    let agentId = agentPathMatch ? agentPathMatch[1] : req.query.agent_id;
 
-    if (agentId) {
-      // Scoped check: Fast row-lookup if agent ID is known (via path or query)
+  if (req.method === 'GET' && (agentPathMatch || isAgentBundle)) {
+    const agentId = agentPathMatch ? agentPathMatch[1] : req.query.agent_id;
+    if (typeof agentId === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(agentId)) {
       const agent = db.prepare('SELECT token_hash FROM agents WHERE id = ?').get(agentId);
-      if (agent && agent.token_hash && verifyPassword(token, agent.token_hash)) {
+      if (agent && agent.token_hash && verifyAgentToken(token, agent.token_hash)) {
+        req.isAgent = true;
+        req.agentId = agentId;
         return next();
       }
-    } else if (isAgentBundle || isGlobalJobsGet) {
-       // Fallback: Full table scan ONLY if agent ID is completely missing (legacy compat)
-       const agents = db.prepare('SELECT id, token_hash FROM agents LIMIT 50').all();
-       for (const agent of agents) {
-         if (agent.token_hash && verifyPassword(token, agent.token_hash)) {
-           return next();
-         }
-       }
     }
   }
 
-  return res.status(401).json({ error: 'Unauthorized Session' });
+  return res.status(401).json({ error: 'Unauthorized Access' });
 }
 
 app.use(verifyToken);
 
+app.get('/api/me', (req, res) => {
+  if (req.isAgent || !req.user) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  res.json({ id: req.user.id, username: req.user.username, role: req.user.role });
+});
+
 app.get('/api/dashboard/summary', (req, res) => {
   try {
     const agents = db.prepare('SELECT id, name, hostname, ip_address, platform, status, last_seen, cpu_load, ram_usage, uptime FROM agents').all();
-    const withHistory = agents.map(agent => {
+    const withHistory = agents.map((agent) => {
       try {
-        const history = db.prepare(`
-          SELECT hour_bucket, status FROM agent_status_history 
-          WHERE agent_id = ? 
+        const sh = db.prepare(`
+          SELECT hour_bucket, status FROM agent_status_history
+          WHERE agent_id = ?
           ORDER BY hour_bucket DESC LIMIT 24
         `).all(agent.id);
-        return { ...agent, status_history: history.reverse() };
-      } catch(e) {
+        return { ...agent, status_history: sh.reverse() };
+      } catch (_) {
         return { ...agent, status_history: [] };
       }
     });
 
-    const history = db.prepare(`
-      SELECT h.*, j.name as job_name, j.backup_type, j.source_paths, j.exclude_paths, a.hostname as agent_hostname 
+    const rawHistory = db.prepare(`
+      SELECT h.*, j.name as job_name, j.backup_type, j.source_paths, j.exclude_paths, a.hostname as agent_hostname
       FROM backup_history h
       JOIN backup_jobs j ON h.job_id = j.id
       JOIN agents a ON j.agent_id = a.id
       ORDER BY h.start_time DESC LIMIT 50
     `).all();
+    const history = rawHistory.map(redactHistoryRow);
 
     const downtime = db.prepare(`
       SELECT e.*, a.name as agent_name, a.hostname as agent_hostname
@@ -222,286 +551,319 @@ app.get('/api/dashboard/summary', (req, res) => {
       ORDER BY e.start_time DESC LIMIT 20
     `).all();
 
-    const destinationsRaw = db.prepare('SELECT * FROM destinations').all();
-    const destinations = destinationsRaw.map(d => {
-      const rawConfig = decrypt(d.config);
-      let parsedConfig = {};
-      if (rawConfig) {
-        try {
-          parsedConfig = JSON.parse(rawConfig);
-          if (parsedConfig.secretAccessKey) parsedConfig.secretAccessKey = '********';
-          if (parsedConfig.password) parsedConfig.password = '********';
-        } catch (err) {}
-      }
-      return { ...d, config: parsedConfig };
-    });
+    const destinations = getRedactedDestinations();
 
     res.json({
       agents: withHistory,
       history,
       downtime,
       destinations,
-      server_time: new Date().toISOString()
+      server_time: new Date().toISOString(),
     });
-  } catch(err) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to load dashboard summary' });
   }
 });
 
 app.get('/api/agents/:id/summary', (req, res) => {
   try {
     const { id } = req.params;
-
     const agent = db.prepare('SELECT id, name, hostname, ip_address, platform, status, last_seen, cpu_load, ram_usage, uptime FROM agents WHERE id = ?').get(id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
 
     let status_history = [];
     try {
       const sh = db.prepare(`
-        SELECT hour_bucket, status FROM agent_status_history 
-        WHERE agent_id = ? 
+        SELECT hour_bucket, status FROM agent_status_history
+        WHERE agent_id = ?
         ORDER BY hour_bucket DESC LIMIT 24
       `).all(id);
       status_history = sh.reverse();
-    } catch(e) {}
+    } catch (_) {}
 
-    const history = db.prepare(`
+    const rawHistory = db.prepare(`
       SELECT h.*, j.name as job_name, j.backup_type, j.source_paths, j.exclude_paths
       FROM backup_history h
       JOIN backup_jobs j ON h.job_id = j.id
       WHERE j.agent_id = ?
       ORDER BY h.start_time DESC LIMIT 50
     `).all(id);
+    const history = rawHistory.map(redactHistoryRow);
 
-    const jobs = db.prepare('SELECT * FROM backup_jobs WHERE agent_id = ?').all(id);
+    const rawJobs = db.prepare('SELECT * FROM backup_jobs WHERE agent_id = ?').all(id);
+    const jobs = rawJobs.map((j) => ({
+      ...j,
+      source_paths: redactDbJobSourcePaths(j.backup_type, j.source_paths),
+    }));
 
-    const destinationsRaw = db.prepare('SELECT * FROM destinations').all();
-    const destinations = destinationsRaw.map(d => {
-      const rawConfig = decrypt(d.config);
-      let parsedConfig = {};
-      if (rawConfig) {
-        try {
-          parsedConfig = JSON.parse(rawConfig);
-          if (parsedConfig.secretAccessKey) parsedConfig.secretAccessKey = '********';
-          if (parsedConfig.password) parsedConfig.password = '********';
-        } catch (err) {}
-      }
-      return { ...d, config: parsedConfig };
-    });
+    const destinations = getRedactedDestinations();
 
     res.json({
       agent: { ...agent, status_history },
       history,
       jobs,
       destinations,
-      server_time: new Date().toISOString()
+      server_time: new Date().toISOString(),
     });
-  } catch(err) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to load agent summary' });
   }
 });
 
-app.get('/api/users', (req, res) => {
-  const users = db.prepare('SELECT id, username, created_at FROM users').all();
+app.get('/api/users', requireAdmin, (req, res) => {
+  const users = db.prepare('SELECT id, username, role, created_at FROM users').all();
   res.json(users);
 });
 
 app.post('/api/users', strictLimiter, requireAdmin, (req, res) => {
-  const { username, password } = req.body;
-  if (!username || !/^[a-zA-Z0-9_-]{3,32}$/.test(username)) {
+  const { username, password } = req.body || {};
+  if (typeof username !== 'string' || !/^[a-zA-Z0-9_-]{3,32}$/.test(username)) {
     return res.status(400).json({ error: 'Username must be 3-32 alphanumeric characters.' });
   }
-  if (!password || password.length < 8) {
-    return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  if (typeof password !== 'string' || password.length < 8 || password.length > 1024) {
+    return res.status(400).json({ error: 'Password must be 8-1024 characters.' });
   }
   try {
-    const stmt = db.prepare('INSERT INTO users (id, username, password_hash) VALUES (?, ?, ?)');
-    stmt.run(`user_${crypto.randomUUID()}`, username, hashPassword(password));
+    db.prepare('INSERT INTO users (id, username, password_hash) VALUES (?, ?, ?)')
+      .run(`user_${crypto.randomUUID()}`, username, hashPassword(password));
     res.status(201).json({ success: true });
   } catch (err) {
-    res.status(400).json({ error: err.message.includes('UNIQUE') ? 'Username taken' : err.message });
+    res.status(400).json({ error: err.message.includes('UNIQUE') ? 'Username taken' : 'Failed to create user' });
   }
 });
 
 app.put('/api/users/:id/reset', strictLimiter, requireAdmin, (req, res) => {
-  const { newPassword } = req.body;
-  if (!newPassword || newPassword.length < 8) {
-    return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  const { newPassword } = req.body || {};
+  if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 1024) {
+    return res.status(400).json({ error: 'Password must be 8-1024 characters.' });
   }
   db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), req.params.id);
-  // Invalidate all existing sessions for this user
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
   res.json({ success: true });
 });
 
 app.delete('/api/users/:id', strictLimiter, requireAdmin, (req, res) => {
-  // Prevent deleting the very last user
+  if (req.user && req.user.id === req.params.id) {
+    return res.status(400).json({ error: 'You cannot delete your own active account.' });
+  }
   const count = db.prepare('SELECT COUNT(*) as c FROM users').get().c;
   if (count <= 1) return res.status(400).json({ error: 'Cannot delete the only remaining user.' });
-  
+
   db.prepare('DELETE FROM users WHERE id = ?').run(req.params.id);
   res.json({ success: true });
 });
 
-const fs = require('fs');
-const path = require('path');
-
-function setSetting(key, value) {
-  db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(key, value);
-}
-
-app.get('/api/settings', (req, res) => {
+app.get('/api/settings', requireAdmin, (req, res) => {
   const rows = db.prepare('SELECT key, value FROM settings').all();
   const result = {};
-  rows.forEach(r => result[r.key] = r.value);
+  rows.forEach((r) => {
+    if (SECRET_NOTIFICATION_KEYS.has(r.key)) {
+      result[r.key] = r.value ? '********' : '';
+    } else {
+      result[r.key] = r.value;
+    }
+  });
   res.json(result);
 });
 
 app.post('/api/settings/timezone', requireAdmin, (req, res) => {
-  const { timezone } = req.body;
-  if (timezone) {
-    const stmt = db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('timezone', ?)");
-    stmt.run(timezone);
+  const { timezone } = req.body || {};
+  if (timezone !== undefined && timezone !== null && timezone !== '') {
+    if (!isValidTimezone(timezone)) {
+      return res.status(400).json({ error: 'Invalid IANA timezone identifier' });
+    }
+    setSetting('timezone', timezone.trim());
   }
   res.json({ success: true });
 });
 
-app.post('/api/settings/domain', requireAdmin, (req, res) => {
-  const { domain } = req.body;
-  if (!domain || !domain.match(/^[a-zA-Z0-9.-]+$/)) return res.status(400).json({ error: 'Valid domain is required' });
+app.post('/api/settings/domain', strictLimiter, requireAdmin, (req, res) => {
+  const { domain } = req.body || {};
+  if (typeof domain !== 'string' || !/^[a-zA-Z0-9.-]{1,253}$/.test(domain) || domain.includes('..')) {
+    return res.status(400).json({ error: 'Valid domain is required' });
+  }
   setSetting('domain', domain);
   res.json({ success: true, domain });
 });
 
-app.post('/api/settings/email', requireAdmin, (req, res) => {
-  const { email } = req.body;
-  if (!email || !email.match(/^[^\s@]+@[^\s@]+\.[^\s@]+$/)) return res.status(400).json({ error: 'Valid email is required' });
+app.post('/api/settings/email', strictLimiter, requireAdmin, (req, res) => {
+  const { email } = req.body || {};
+  if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+    return res.status(400).json({ error: 'Valid email is required' });
+  }
   setSetting('letsencrypt_email', email);
   res.json({ success: true });
 });
 
-app.post('/api/settings/notifications', requireAdmin, (req, res) => {
-  const settings = req.body;
-  for (const [key, val] of Object.entries(settings)) {
-    if (key.startsWith('notification_')) {
-      setSetting(key, String(val));
+app.post('/api/settings/notifications', strictLimiter, requireAdmin, (req, res) => {
+  const payload = req.body;
+  if (!isPlainObject(payload)) {
+    return res.status(400).json({ error: 'Invalid settings payload' });
+  }
+
+  if (payload.notification_smtp_port !== undefined && payload.notification_smtp_port !== '') {
+    const portNum = Number(payload.notification_smtp_port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return res.status(400).json({ error: 'SMTP port must be between 1 and 65535' });
+    }
+  }
+  if (payload.notification_cpu_threshold !== undefined) {
+    const cpuVal = Number(payload.notification_cpu_threshold);
+    if (!Number.isFinite(cpuVal) || cpuVal <= 0 || cpuVal > 1000) {
+      return res.status(400).json({ error: 'CPU threshold must be a positive number' });
+    }
+  }
+  if (payload.notification_ram_threshold !== undefined) {
+    const ramVal = Number(payload.notification_ram_threshold);
+    if (!Number.isFinite(ramVal) || ramVal < 1 || ramVal > 100) {
+      return res.status(400).json({ error: 'RAM threshold must be between 1 and 100' });
+    }
+  }
+
+  for (const [key, rawVal] of Object.entries(payload)) {
+    if (!ALLOWED_NOTIFICATION_KEYS.has(key)) continue;
+    const strVal = rawVal === undefined || rawVal === null ? '' : String(rawVal);
+
+    if (SECRET_NOTIFICATION_KEYS.has(key)) {
+      if (strVal === '********') {
+        const existing = getSetting(key);
+        if (existing && !isEncryptedPayload(existing)) {
+          setSetting(key, encrypt(existing));
+        }
+        continue;
+      }
+      setSetting(key, strVal ? encrypt(strVal) : '');
+    } else {
+      setSetting(key, strVal.slice(0, 512));
     }
   }
   res.json({ success: true });
 });
 
-app.post('/api/settings/notifications/test-smtp', requireAdmin, async (req, res) => {
+app.post('/api/settings/notifications/test-smtp', strictLimiter, requireAdmin, async (req, res) => {
+  const body = req.body;
+  if (!isPlainObject(body)) {
+    return res.status(400).json({ error: 'Invalid SMTP configuration payload' });
+  }
   try {
-    await testSmtpSettings(req.body);
+    const resolvedPass =
+      body.pass === '********' ? decryptOrLegacy(getSetting('notification_smtp_pass')) : body.pass;
+    await testSmtpSettings({ ...body, pass: resolvedPass });
     res.json({ success: true });
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(400).json({ error: err.message || 'SMTP test failed' });
   }
 });
 
-app.post('/api/settings/notifications/test-telegram', requireAdmin, async (req, res) => {
+app.post('/api/settings/notifications/test-telegram', strictLimiter, requireAdmin, async (req, res) => {
+  const body = req.body;
+  if (!isPlainObject(body)) {
+    return res.status(400).json({ error: 'Invalid Telegram configuration payload' });
+  }
   try {
-    await testTelegramSettings(req.body);
+    const resolvedToken =
+      body.token === '********' ? decryptOrLegacy(getSetting('notification_telegram_bot_token')) : body.token;
+    await testTelegramSettings({ ...body, token: resolvedToken });
     res.json({ success: true });
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(400).json({ error: err.message || 'Telegram test failed' });
   }
 });
-
 
 app.post('/api/settings/ssl', strictLimiter, requireAdmin, async (req, res) => {
   const domain = getSetting('domain');
-  const email  = getSetting('letsencrypt_email');
+  const email = getSetting('letsencrypt_email');
 
-  if (!domain || domain === 'localhost') {
+  if (!domain || domain === 'localhost' || !/^[a-zA-Z0-9.-]{1,253}$/.test(domain) || domain.includes('..')) {
     return res.status(400).json({ error: 'A valid domain must be configured before enabling SSL.' });
   }
   if (!email) {
-    return res.status(400).json({ error: 'A Let\'s Encrypt email is required before enabling SSL.' });
+    return res.status(400).json({ error: 'Let\'s Encrypt email must be configured before enabling SSL.' });
   }
 
-  // Stream logs back to client
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.setHeader('Transfer-Encoding', 'chunked');
   res.write(`[AegisSight] Starting SSL provisioning for ${domain}...\n`);
 
+  let tmpDir = null;
   try {
-    // Run certbot inside the certbot container (or directly if not in Docker) using spawnSync
+    if (process.env.CERTBOT_CONTAINER && !fs.existsSync('/var/run/docker.sock')) {
+      throw new Error(
+        `Automatic container orchestration via docker.sock is disabled for container hardening. On the host run: docker compose exec certbot certbot certonly --webroot -w /var/www/certbot -d ${domain} --email ${email} --agree-tos --non-interactive`
+      );
+    }
+
     const cmd = process.env.CERTBOT_CONTAINER ? 'docker' : 'certbot';
-    const args = process.env.CERTBOT_CONTAINER 
+    const args = process.env.CERTBOT_CONTAINER
       ? ['exec', process.env.CERTBOT_CONTAINER, 'certbot', 'certonly', '--webroot', '-w', '/var/www/certbot', '-d', domain, '--email', email, '--agree-tos', '--non-interactive', '--force-renewal']
       : ['certonly', '--webroot', '-w', '/var/www/certbot', '-d', domain, '--email', email, '--agree-tos', '--non-interactive', '--force-renewal'];
 
-    res.write('[AegisSight] Running Certbot...\n');
-    const { spawnSync } = require('child_process');
-    const child = spawnSync(cmd, args, { timeout: 120000 });
-    res.write(child.stdout?.toString() || '');
-    if (child.stderr) res.write(child.stderr.toString());
-    
-    if (child.status !== 0) {
-      throw new Error(`Certbot failed with status ${child.status}`);
+    res.write('[AegisSight] Requesting SSL certificate from Let\'s Encrypt...\n');
+    const certbotResult = spawnSync(cmd, args, { timeout: 120000 });
+    const stdout = certbotResult.stdout?.toString() || '';
+    const stderr = certbotResult.stderr?.toString() || '';
+    res.write(stdout + '\n' + stderr + '\n');
+
+    if (certbotResult.status !== 0) {
+      throw new Error(`Certbot failed with exit code ${certbotResult.status}`);
     }
 
-    // Swap Nginx config to SSL version — use spawnSync arrays (no shell injection)
-    try {
-      const { spawnSync: _spawnSync } = require('child_process');
-      const nginxContainer = process.env.NGINX_CONTAINER || 'aegissight-nginx';
-      const nginxSslConf = path.join(__dirname, '../../nginx/nginx.conf');
-      const rendered = fs.readFileSync(nginxSslConf, 'utf8').replace(/\$\{DOMAIN\}/g, domain);
-      
+    res.write('[AegisSight] Certificate obtained! Updating Nginx configuration...\n');
+    setSetting('ssl_enabled', 'true');
+
+    if (process.env.NGINX_CONTAINER) {
+      const nginxConfTemplatePath = path.join(__dirname, 'nginx/nginx.conf');
+      const fallbackTemplatePath = path.join(__dirname, '../../nginx/nginx.conf');
+      const templatePath = fs.existsSync(nginxConfTemplatePath) ? nginxConfTemplatePath : fallbackTemplatePath;
+      const rendered = fs.readFileSync(templatePath, 'utf8').replace(/\$\{DOMAIN\}/g, domain);
+      const nginxContainer = process.env.NGINX_CONTAINER;
+
       const sharedConfigPath = '/etc/nginx/conf.d/default.conf';
       try {
         fs.writeFileSync(sharedConfigPath, rendered);
         res.write('[AegisSight] Wrote SSL configuration directly to shared volume.\n');
-      } catch (writeErr) {
-        fs.writeFileSync('/tmp/aegis-nginx-ssl.conf', rendered);
-        const cpResult = _spawnSync('docker', ['cp', '/tmp/aegis-nginx-ssl.conf', `${nginxContainer}:/etc/nginx/conf.d/default.conf`], { timeout: 30000 });
+      } catch (_) {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-nginx-'));
+        const tmpConfPath = path.join(tmpDir, 'default.conf');
+        fs.writeFileSync(tmpConfPath, rendered, { mode: 0o600 });
+        const cpResult = spawnSync('docker', ['cp', tmpConfPath, `${nginxContainer}:/etc/nginx/conf.d/default.conf`], { timeout: 30000 });
         if (cpResult.status !== 0) throw new Error(cpResult.stderr?.toString() || 'docker cp failed');
         res.write('[AegisSight] Copied SSL configuration to Nginx container.\n');
       }
 
-      const reloadResult = _spawnSync('docker', ['exec', nginxContainer, 'nginx', '-s', 'reload'], { timeout: 30000 });
+      const reloadResult = spawnSync('docker', ['exec', nginxContainer, 'nginx', '-s', 'reload'], { timeout: 30000 });
       if (reloadResult.status !== 0) throw new Error(reloadResult.stderr?.toString() || 'nginx reload failed');
-
       res.write('[AegisSight] Nginx reloaded with SSL configuration.\n');
-    } catch (nginxErr) {
-      res.write(`[AegisSight] Warning: Could not reload Nginx automatically: ${nginxErr.message}\n`);
-      res.write('[AegisSight] Please run: docker exec aegissight-nginx nginx -s reload\n');
     }
 
-    setSetting('ssl_enabled', 'true');
-    res.write('[AegisSight] ✓ SSL enabled successfully!\n');
+    res.write(`[AegisSight] ✓ SSL enabled successfully! Your dashboard is now live at https://${domain}\n`);
     res.end();
   } catch (err) {
     res.write(`[AegisSight] ✗ SSL provisioning failed: ${err.message}\n`);
     res.end();
+  } finally {
+    if (tmpDir) {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+    }
   }
 });
 
 // ── Update & Rollback APIs ────────────────────────────────────────────────────
-const https = require('https');
-
-const REPO_OWNER = 'kishorksukumar';
-const REPO_NAME  = 'AegisSight';
-const BACKUPS_DIR = path.join(__dirname, 'data', 'backups');
-const DB_PATH = path.join(__dirname, 'data', 'aegissight.sqlite');
-
-// Ensure backups dir exists
-if (!fs.existsSync(BACKUPS_DIR)) fs.mkdirSync(BACKUPS_DIR, { recursive: true });
 
 function getGitHubRelease() {
   return new Promise((resolve, reject) => {
     const options = {
       hostname: 'api.github.com',
       path: `/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`,
-      headers: { 'User-Agent': 'AegisSight-Self-Hosted' }
+      headers: { 'User-Agent': 'AegisSight-Updater/1.0' },
+      timeout: 8000,
     };
     https.get(options, (res) => {
       let data = '';
-      res.on('data', chunk => data += chunk);
+      res.on('data', (chunk) => { data += chunk; });
       res.on('end', () => {
         try { resolve(JSON.parse(data)); }
-        catch(e) { reject(e); }
+        catch (e) { reject(e); }
       });
     }).on('error', reject);
   });
@@ -509,51 +871,57 @@ function getGitHubRelease() {
 
 function getCurrentGitCommit() {
   try {
-    const { spawnSync } = require('child_process');
     const result = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: path.join(__dirname, '../..') });
     return result.stdout?.toString().trim() || 'unknown';
+  } catch (_) {
+    return 'unknown';
   }
-  catch(e) { return 'unknown'; }
 }
 
-function createSnapshot(label) {
+async function createSnapshot(label) {
+  const safeLabel = String(label || 'manual').replace(/[^a-zA-Z0-9_-]/g, '');
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const commit    = getCurrentGitCommit();
-  const snapName  = `${timestamp}__${label}__${commit}.sqlite`;
-  const snapPath  = path.join(BACKUPS_DIR, snapName);
+  const commit = getCurrentGitCommit().replace(/[^a-zA-Z0-9_-]/g, '') || 'unknown';
+  const snapName = `${timestamp}__${safeLabel}__${commit}.sqlite`;
+  const snapPath = path.join(BACKUPS_DIR, snapName);
   if (fs.existsSync(DB_PATH)) {
-    fs.copyFileSync(DB_PATH, snapPath);
+    await db.backup(snapPath);
+    try { fs.chmodSync(snapPath, 0o600); } catch (_) {}
   }
   return { snapName, snapPath, timestamp, commit };
 }
 
-app.get('/api/update/status', async (req, res) => {
+app.get('/api/update/status', requireAdmin, async (req, res) => {
   try {
-    const currentVersion = getSetting('app_version') || '0.2.0';
-    const currentCommit  = getCurrentGitCommit();
-    let latestRelease    = null;
-    let updateAvailable  = false;
+    const currentVersion = getSetting('app_version') || '0.7.0';
+    const currentCommit = getCurrentGitCommit();
+    let latestRelease = null;
+    let updateAvailable = false;
 
     try {
       const release = await getGitHubRelease();
       if (release && release.tag_name) {
-        latestRelease   = { version: release.tag_name.replace(/^v/, ''), tag: release.tag_name, url: release.html_url, body: release.body };
+        latestRelease = {
+          version: release.tag_name.replace(/^v/, ''),
+          tag: release.tag_name,
+          url: release.html_url,
+          body: release.body,
+        };
         updateAvailable = latestRelease.version !== currentVersion;
       }
-    } catch(e) {
+    } catch (_) {
       // GitHub unreachable — still return current info
     }
 
     res.json({ currentVersion, currentCommit, latestRelease, updateAvailable });
-  } catch(err) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to check update status' });
   }
 });
 
-app.post('/api/update/apply', strictLimiter, requireAdmin, (req, res) => {
+app.post('/api/update/apply', strictLimiter, requireAdmin, async (req, res) => {
   const repoRoot = path.join(__dirname, '../..');
 
-  // Streaming response
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.setHeader('Transfer-Encoding', 'chunked');
   const log = (msg) => res.write(msg + '\n');
@@ -561,87 +929,97 @@ app.post('/api/update/apply', strictLimiter, requireAdmin, (req, res) => {
   try {
     log('[AegisSight] ─── Starting Update Process ───────────────────');
 
-    // 1. Snapshot DB before anything
     log('[AegisSight] Step 1/4: Creating database snapshot...');
-    const { snapName } = createSnapshot('pre-update');
+    const { snapName } = await createSnapshot('pre-update');
     log(`[AegisSight] ✓ Snapshot saved: ${snapName}`);
 
-    // 2. Store current commit for potential rollback ref
     const prevCommit = getCurrentGitCommit();
     log(`[AegisSight] Current commit: ${prevCommit}`);
 
-    // 3. Pull latest code — use spawnSync array (no shell injection)
+    if (!fs.existsSync('/var/run/docker.sock')) {
+      throw new Error('In-container Docker updates are disabled (docker.sock not mounted). Run ./update.sh on the host.');
+    }
+
     log('[AegisSight] Step 2/4: Pulling latest code from GitHub...');
-    const { spawnSync: _spawn } = require('child_process');
-    const pullResult = _spawn('git', ['pull', 'origin', 'main'], { cwd: repoRoot, timeout: 60000 });
+    const pullResult = spawnSync('git', ['pull', 'origin', 'main'], { cwd: repoRoot, timeout: 60000 });
     if (pullResult.status !== 0) throw new Error(pullResult.stderr?.toString() || 'git pull failed');
     log(pullResult.stdout?.toString() || 'Already up to date.');
 
     const newCommit = getCurrentGitCommit();
     log(`[AegisSight] ✓ Updated to commit: ${newCommit}`);
 
-    // 4. Rebuild & restart containers — use spawnSync array (no shell injection)
     log('[AegisSight] Step 3/4: Rebuilding containers (this may take a minute)...');
-    const composeResult = _spawn('docker', ['compose', 'up', '-d', '--build'], { cwd: repoRoot, timeout: 300000 });
+    const composeResult = spawnSync('docker', ['compose', 'up', '-d', '--build'], { cwd: repoRoot, timeout: 300000 });
     if (composeResult.status !== 0) throw new Error(composeResult.stderr?.toString() || 'docker compose failed');
     log(composeResult.stdout?.toString() || '[AegisSight] Containers rebuilt and restarted.');
 
-    // 5. Update version in settings
     const newVersion = (() => {
-      try { return JSON.parse(fs.readFileSync(path.join(repoRoot, 'master-app/backend/package.json'), 'utf8')).version; }
-      catch(e) { return getSetting('app_version'); }
+      try {
+        return JSON.parse(fs.readFileSync(path.join(repoRoot, 'master-app/backend/package.json'), 'utf8')).version;
+      } catch (_) {
+        return getSetting('app_version');
+      }
     })();
     setSetting('app_version', newVersion);
 
-    log('[AegisSight] Step 4/4: Finalizing...');
+    log(`[AegisSight] Step 4/4: Done!`);
     log(`[AegisSight] ✓ AegisSight updated to v${newVersion} successfully!`);
     log('[AegisSight] ─────────────────────────────────────────────────');
     res.end();
-  } catch(err) {
+  } catch (err) {
     log(`[AegisSight] ✗ Update failed: ${err.message}`);
     log('[AegisSight] Your previous version is still running. Use Rollback to restore the DB if needed.');
     res.end();
   }
 });
 
-app.get('/api/update/backups', (req, res) => {
+app.get('/api/update/backups', requireAdmin, (req, res) => {
   try {
     const files = fs.readdirSync(BACKUPS_DIR)
-      .filter(f => f.endsWith('.sqlite'))
-      .map(f => {
+      .filter((f) => f.endsWith('.sqlite'))
+      .map((f) => {
         const stat = fs.statSync(path.join(BACKUPS_DIR, f));
-        // Parse: TIMESTAMP__LABEL__COMMIT.sqlite
         const parts = f.replace('.sqlite', '').split('__');
         return {
           filename: f,
+          timestamp: parts[0] || '',
           label: parts[1] || 'manual',
           commit: parts[2] || 'unknown',
+          sizeBytes: stat.size,
           createdAt: stat.mtime.toISOString(),
-          sizeBytes: stat.size
         };
       })
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
     res.json(files);
-  } catch(err) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to list snapshots' });
   }
 });
 
-app.post('/api/update/snapshot', requireAdmin, (req, res) => {
+app.post('/api/update/snapshot', strictLimiter, requireAdmin, async (req, res) => {
   try {
-    const { snapName, timestamp, commit } = createSnapshot('manual');
+    const { snapName, timestamp, commit } = await createSnapshot('manual');
     res.json({ success: true, filename: snapName, timestamp, commit });
-  } catch(err) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to create snapshot' });
   }
 });
 
-app.post('/api/update/rollback', strictLimiter, requireAdmin, (req, res) => {
-  const { filename } = req.body;
-  if (!filename) return res.status(400).json({ error: 'filename is required' });
+app.post('/api/update/rollback', strictLimiter, requireAdmin, async (req, res) => {
+  const { filename } = req.body || {};
+  if (typeof filename !== 'string' || !filename.trim()) {
+    return res.status(400).json({ error: 'filename is required' });
+  }
 
-  const filePath = path.join(BACKUPS_DIR, path.basename(filename)); // basename prevents path traversal
-  if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Snapshot not found' });
+  const safeName = path.basename(filename);
+  if (safeName !== filename || !/^[a-zA-Z0-9._-]+\.sqlite$/.test(safeName)) {
+    return res.status(400).json({ error: 'Invalid snapshot filename' });
+  }
+
+  const filePath = path.join(BACKUPS_DIR, safeName);
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    return res.status(404).json({ error: 'Snapshot not found' });
+  }
 
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.setHeader('Transfer-Encoding', 'chunked');
@@ -649,52 +1027,53 @@ app.post('/api/update/rollback', strictLimiter, requireAdmin, (req, res) => {
 
   try {
     log('[AegisSight] ─── Starting Rollback ─────────────────────────');
-
-    // Safety snapshot of current DB
     log('[AegisSight] Creating safety snapshot of current state...');
-    const { snapName } = createSnapshot('pre-rollback');
+    const { snapName } = await createSnapshot('pre-rollback');
     log(`[AegisSight] ✓ Safety snapshot: ${snapName}`);
 
-    // Restore chosen snapshot
-    log(`[AegisSight] Restoring: ${filename}...`);
+    log(`[AegisSight] Restoring: ${safeName}...`);
     fs.copyFileSync(filePath, DB_PATH);
+    try { fs.chmodSync(DB_PATH, 0o600); } catch (_) {}
     log('[AegisSight] ✓ Database restored.');
 
-    // Restart backend container so the restored DB is loaded fresh
-    try {
-      const backendContainer = process.env.BACKEND_CONTAINER || 'aegissight-backend';
-      // Use spawnSync array form to avoid shell injection via env variables
-      const { spawnSync: _spawnSync2 } = require('child_process');
-      const result = _spawnSync2('docker', ['restart', backendContainer], { timeout: 30000 });
-      if (result.status === 0) {
-        log('[AegisSight] ✓ Backend container restarted with restored database.');
-      } else {
-        throw new Error(result.stderr?.toString() || 'docker restart failed');
+    if (fs.existsSync('/var/run/docker.sock')) {
+      try {
+        const backendContainer = process.env.BACKEND_CONTAINER || 'aegissight-backend';
+        const result = spawnSync('docker', ['restart', backendContainer], { timeout: 30000 });
+        if (result.status === 0) {
+          log('[AegisSight] ✓ Backend container restarted with restored database.');
+        } else {
+          throw new Error(result.stderr?.toString() || 'docker restart failed');
+        }
+      } catch (_) {
+        log('[AegisSight] ⚠ Could not auto-restart container. Run on host: docker compose restart backend');
       }
-    } catch(e) {
-      log('[AegisSight] ⚠ Could not auto-restart container. Run: docker restart aegissight-backend');
+    } else {
+      log('[AegisSight] ⚠ Restart backend container from host to reload restored database: docker compose restart backend');
     }
 
     log('[AegisSight] ✓ Rollback complete.');
     log('[AegisSight] ─────────────────────────────────────────────────');
     res.end();
-  } catch(err) {
+  } catch (err) {
     log(`[AegisSight] ✗ Rollback failed: ${err.message}`);
     res.end();
   }
 });
 
+// ── Agents & Jobs APIs ────────────────────────────────────────────────────────
+
 app.get('/api/agents', (req, res) => {
-  const agents = db.prepare('SELECT id, name, hostname, ip_address, platform, status, last_seen, uptime FROM agents').all();
-  const withHistory = agents.map(agent => {
+  const agents = db.prepare('SELECT id, name, hostname, ip_address, platform, status, last_seen, cpu_load, ram_usage, uptime FROM agents').all();
+  const withHistory = agents.map((agent) => {
     try {
-      const history = db.prepare(`
-        SELECT hour_bucket, status FROM agent_status_history 
-        WHERE agent_id = ? 
+      const sh = db.prepare(`
+        SELECT hour_bucket, status FROM agent_status_history
+        WHERE agent_id = ?
         ORDER BY hour_bucket DESC LIMIT 24
       `).all(agent.id);
-      return { ...agent, status_history: history.reverse() };
-    } catch(e) {
+      return { ...agent, status_history: sh.reverse() };
+    } catch (_) {
       return { ...agent, status_history: [] };
     }
   });
@@ -702,49 +1081,58 @@ app.get('/api/agents', (req, res) => {
 });
 
 app.post('/api/agents', strictLimiter, requireAdmin, (req, res) => {
-  const { id } = req.body;
-  if (!id) return res.status(400).json({ error: 'Agent ID is required' });
+  const { id } = req.body || {};
+  if (typeof id !== 'string' || !id) return res.status(400).json({ error: 'Agent ID is required' });
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
     return res.status(400).json({ error: 'Agent ID must be 1-64 alphanumeric characters (hyphens and underscores allowed).' });
   }
   const rawToken = crypto.randomBytes(32).toString('hex');
-  const tokenHash = hashPassword(rawToken);
+  const tokenHash = hashAgentToken(rawToken);
   try {
     db.prepare(`
-      INSERT INTO agents (id, status, token_hash) 
+      INSERT INTO agents (id, status, token_hash)
       VALUES (?, 'offline', ?)
+      ON CONFLICT(id) DO UPDATE SET token_hash = excluded.token_hash
     `).run(id, tokenHash);
     res.status(201).json({ success: true, id, token: rawToken });
   } catch (err) {
-    res.status(400).json({ error: 'Agent ID may already exist or another error occurred' });
+    res.status(500).json({ error: 'Failed to register agent enrollment token' });
   }
 });
 
 app.get('/api/agents/:id', (req, res) => {
+  if (req.isAgent && req.agentId !== req.params.id) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   const agent = db.prepare('SELECT id, name, hostname, ip_address, platform, status, last_seen, cpu_load, ram_usage, uptime FROM agents WHERE id = ?').get(req.params.id);
   if (!agent) return res.status(404).json({ error: 'Agent not found' });
   res.json(agent);
 });
 
-app.post('/api/agents/:id/rename', requireAdmin, (req, res) => {
-  const { name } = req.body;
+app.post('/api/agents/:id/rename', strictLimiter, requireAdmin, (req, res) => {
+  const { name } = req.body || {};
+  if (name !== null && name !== undefined && typeof name !== 'string') {
+    return res.status(400).json({ error: 'Name must be a string' });
+  }
+  const trimmed = typeof name === 'string' ? name.trim().slice(0, 100) : null;
   try {
-    db.prepare('UPDATE agents SET name = ? WHERE id = ?').run(name || null, req.params.id);
+    const info = db.prepare('UPDATE agents SET name = ? WHERE id = ?').run(trimmed || null, req.params.id);
+    if (info.changes === 0) return res.status(404).json({ error: 'Agent not found' });
     io.emit('dashboard:agents_updated');
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'Failed to rename agent' });
   }
 });
 
-app.delete('/api/agents/:id', requireAdmin, (req, res) => {
+app.delete('/api/agents/:id', strictLimiter, requireAdmin, (req, res) => {
   const { id } = req.params;
   try {
-    const deleteHistory = db.prepare(`DELETE FROM backup_history WHERE job_id IN (SELECT id FROM backup_jobs WHERE agent_id = ?)`);
-    const deleteJobs = db.prepare(`DELETE FROM backup_jobs WHERE agent_id = ?`);
-    const deleteStatusHistory = db.prepare(`DELETE FROM agent_status_history WHERE agent_id = ?`);
-    const deleteDowntimeEvents = db.prepare(`DELETE FROM agent_downtime_events WHERE agent_id = ?`);
-    const deleteAgent = db.prepare(`DELETE FROM agents WHERE id = ?`);
+    const deleteHistory = db.prepare('DELETE FROM backup_history WHERE job_id IN (SELECT id FROM backup_jobs WHERE agent_id = ?)');
+    const deleteJobs = db.prepare('DELETE FROM backup_jobs WHERE agent_id = ?');
+    const deleteStatusHistory = db.prepare('DELETE FROM agent_status_history WHERE agent_id = ?');
+    const deleteDowntimeEvents = db.prepare('DELETE FROM agent_downtime_events WHERE agent_id = ?');
+    const deleteAgent = db.prepare('DELETE FROM agents WHERE id = ?');
 
     const transaction = db.transaction(() => {
       deleteHistory.run(id);
@@ -765,17 +1153,14 @@ app.delete('/api/agents/:id', requireAdmin, (req, res) => {
 
 app.get('/api/agents/:id/status-history', (req, res) => {
   try {
-    // Return last 24 records from status history
-    const history = db.prepare(`
-      SELECT hour_bucket, status FROM agent_status_history 
-      WHERE agent_id = ? 
+    const sh = db.prepare(`
+      SELECT hour_bucket, status FROM agent_status_history
+      WHERE agent_id = ?
       ORDER BY hour_bucket DESC LIMIT 24
     `).all(req.params.id);
-    
-    // Return sorted in chronological order (oldest to newest)
-    res.json(history.reverse());
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.json(sh.reverse());
+  } catch (_) {
+    res.status(500).json({ error: 'Failed to fetch status history' });
   }
 });
 
@@ -788,43 +1173,93 @@ app.get('/api/downtime', (req, res) => {
       ORDER BY e.start_time DESC LIMIT 20
     `).all();
     res.json(events);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+  } catch (_) {
+    res.status(500).json({ error: 'Failed to fetch downtime events' });
   }
 });
 
 app.get('/api/agents/:id/history', (req, res) => {
-  const history = db.prepare(`
-    SELECT h.*, j.name as job_name
+  const rawHistory = db.prepare(`
+    SELECT h.*, j.name as job_name, j.backup_type, j.source_paths, j.exclude_paths
     FROM backup_history h
     JOIN backup_jobs j ON h.job_id = j.id
     WHERE j.agent_id = ?
     ORDER BY h.start_time DESC LIMIT 50
   `).all(req.params.id);
-  res.json(history);
+  res.json(rawHistory.map(redactHistoryRow));
 });
 
 app.get('/api/agents/:id/jobs', (req, res) => {
+  if (req.isAgent && req.agentId !== req.params.id) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   const jobs = db.prepare(`
-    SELECT j.*, d.type as dest_type, d.config as dest_config 
-    FROM backup_jobs j 
-    LEFT JOIN destinations d ON j.destination_id = d.id 
+    SELECT j.*, d.type as dest_type, d.config as dest_config
+    FROM backup_jobs j
+    LEFT JOIN destinations d ON j.destination_id = d.id
     WHERE j.agent_id = ?
   `).all(req.params.id);
-  const parsedJobs = jobs.map(j => ({ ...j, dest_config: j.dest_config ? decrypt(j.dest_config) : null }));
+
   const tzRow = db.prepare("SELECT value FROM settings WHERE key = 'timezone'").get();
   const tz = tzRow ? tzRow.value : 'UTC';
-  res.json({ jobs: parsedJobs, timezone: tz });
+
+  // Only authenticated agents need decrypted destination credentials and DB passwords
+  if (req.isAgent) {
+    const parsedJobs = jobs.map((j) => ({
+      ...j,
+      dest_config: j.dest_config ? decrypt(j.dest_config) : null,
+      source_paths: decryptJobSourcePathsForAgent(j.backup_type, j.source_paths),
+    }));
+    return res.json({ jobs: parsedJobs, timezone: tz });
+  }
+
+  const sanitizedJobs = jobs.map(({ dest_config, ...rest }) => ({
+    ...rest,
+    source_paths: redactDbJobSourcePaths(rest.backup_type, rest.source_paths),
+  }));
+  return res.json({ jobs: sanitizedJobs, timezone: tz });
 });
 
 app.put('/api/agents/:id/restore', strictLimiter, requireAdmin, (req, res) => {
-  const { history_id, target_paths, restore_dir, db_config } = req.body;
-  
-  if (!history_id) return res.status(400).json({ error: 'history_id is required' });
+  const { history_id, target_paths, restore_dir, db_config } = req.body || {};
+
+  if (typeof history_id !== 'string' || !history_id.trim()) {
+    return res.status(400).json({ error: 'history_id is required' });
+  }
+
+  if (restore_dir !== undefined && restore_dir !== null && restore_dir !== '') {
+    if (
+      typeof restore_dir !== 'string' ||
+      restore_dir.includes('\0') ||
+      !restore_dir.startsWith('/') ||
+      restore_dir.split(/[\\/]/).includes('..')
+    ) {
+      return res.status(400).json({ error: 'restore_dir must be a safe absolute path without ".."' });
+    }
+  }
+
+  const safeTargetPaths = [];
+  if (target_paths !== undefined && target_paths !== null) {
+    if (!Array.isArray(target_paths)) {
+      return res.status(400).json({ error: 'target_paths must be an array of strings' });
+    }
+    for (const p of target_paths) {
+      if (
+        typeof p !== 'string' ||
+        !p.trim() ||
+        p.includes('\0') ||
+        p.startsWith('/') ||
+        p.split(/[\\/]/).includes('..')
+      ) {
+        return res.status(400).json({ error: 'Each target_path must be a safe relative archive path' });
+      }
+      safeTargetPaths.push(p.trim());
+    }
+  }
 
   const history = db.prepare('SELECT job_id, archive_name FROM backup_history WHERE id = ?').get(history_id);
-  if (!history || !history.archive_name) {
-    return res.status(400).json({ error: 'Backup history record not found or has no archive name.' });
+  if (!history || !isSafeArchiveName(history.archive_name)) {
+    return res.status(400).json({ error: 'Backup history record not found or has no valid archive name.' });
   }
 
   const job = db.prepare('SELECT agent_id, destination_id, backup_type, source_paths FROM backup_jobs WHERE id = ?').get(history.job_id);
@@ -837,20 +1272,24 @@ app.put('/api/agents/:id/restore', strictLimiter, requireAdmin, (req, res) => {
     return res.status(400).json({ error: 'Destination not found.' });
   }
 
-  const restore_id = `rest-${Date.now()}`;
-  // Track which socket triggered this restore so we can scope progress updates
-  const triggerSocketId = req.headers['x-socket-id'] || null;
-  
+  const isDb = job.backup_type === 'mysql' || job.backup_type === 'postgres';
+  let finalSourcePaths = decryptJobSourcePathsForAgent(job.backup_type, job.source_paths);
+  if (isDb && db_config !== undefined) {
+    try {
+      const normalized = normalizeDbConfigInput(db_config, job.backup_type, job.source_paths);
+      finalSourcePaths = decryptJobSourcePathsForAgent(job.backup_type, JSON.stringify(normalized));
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  }
+
+  const restore_id = `rest-${crypto.randomUUID()}`;
+  const triggerSocketId = typeof req.headers['x-socket-id'] === 'string' ? req.headers['x-socket-id'] : null;
+
   activeRestores.set(restore_id, {
     agentId: req.params.id,
-    triggerSocketId: triggerSocketId
+    triggerSocketId,
   });
-
-  const isDb = (job.backup_type === 'mysql' || job.backup_type === 'postgres');
-  let finalSourcePaths = job.source_paths;
-  if (isDb && db_config) {
-    finalSourcePaths = JSON.stringify(db_config);
-  }
 
   io.to(`agent_${req.params.id}`).emit('agent:trigger_restore', {
     restore_id,
@@ -860,65 +1299,108 @@ app.put('/api/agents/:id/restore', strictLimiter, requireAdmin, (req, res) => {
     source_paths: finalSourcePaths,
     dest_type: destination.type,
     dest_config: decrypt(destination.config),
-    target_paths: target_paths || [],
-    restore_dir: restore_dir || '/'
+    target_paths: safeTargetPaths,
+    restore_dir: restore_dir && restore_dir.trim() !== '' ? restore_dir.trim() : '/',
   });
 
   res.json({ success: true, restore_id });
 });
 
-app.post('/api/jobs', requireAdmin, (req, res) => {
-  const { id, agent_id, name, source_paths, exclude_paths, destination_id, backup_type, cron_schedule, retention_days } = req.body;
-  
+app.post('/api/jobs', strictLimiter, requireAdmin, (req, res) => {
+  const { id, agent_id, name, source_paths, exclude_paths, destination_id, backup_type, cron_schedule, retention_days } = req.body || {};
+
   if (!name || !agent_id || !destination_id || !cron_schedule || !source_paths) {
     return res.status(400).json({ error: 'Missing required fields' });
   }
-
-  const isDb = (backup_type === 'mysql' || backup_type === 'postgres');
-  if (isDb) {
-    if (typeof source_paths !== 'object' || Array.isArray(source_paths) || !source_paths.database) {
-      return res.status(400).json({ error: 'Database details are required (including database name)' });
-    }
-  } else {
-    if (!Array.isArray(source_paths) || source_paths.length === 0) {
-      return res.status(400).json({ error: 'source_paths must be a non-empty array' });
-    }
+  if (typeof name !== 'string' || !/^[a-zA-Z0-9 _.-]{1,64}$/.test(name.trim()) || name.includes('..')) {
+    return res.status(400).json({ error: 'Job name must be 1-64 safe characters (alphanumeric, spaces, hyphens, underscores, dots).' });
   }
 
-  if (typeof cron_schedule !== 'string' || cron_schedule.split(' ').length < 5) {
+  const normalizedBackupType = backup_type || 'full';
+  if (!ALLOWED_JOB_TYPES.has(normalizedBackupType)) {
+    return res.status(400).json({ error: 'backup_type must be full, incremental, mysql, or postgres' });
+  }
+
+  if (!isValidCronExpression(cron_schedule)) {
     return res.status(400).json({ error: 'Invalid cron_schedule format' });
+  }
+
+  const retentionInt = retention_days !== undefined && retention_days !== '' ? Number(retention_days) : 0;
+  if (!Number.isInteger(retentionInt) || retentionInt < 0 || retentionInt > 36500) {
+    return res.status(400).json({ error: 'retention_days must be an integer between 0 and 36500' });
   }
 
   const agent = db.prepare('SELECT id FROM agents WHERE id = ?').get(agent_id);
   if (!agent) return res.status(400).json({ error: 'Agent not found' });
-  
+
   const dest = db.prepare('SELECT id FROM destinations WHERE id = ?').get(destination_id);
   if (!dest) return res.status(400).json({ error: 'Destination not found' });
 
-  const jobId = typeof id === 'string' && id.startsWith('job_') ? id : `job_${crypto.randomUUID()}`;
+  const jobId = typeof id === 'string' && /^job_[a-zA-Z0-9_-]{1,64}$/.test(id) ? id : `job_${crypto.randomUUID()}`;
+  const existingJob = db.prepare('SELECT source_paths FROM backup_jobs WHERE id = ?').get(jobId);
 
-  const stmt = db.prepare(`
-    INSERT OR REPLACE INTO backup_jobs (id, agent_id, name, source_paths, exclude_paths, destination_id, backup_type, cron_schedule, retention_days)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  stmt.run(
-    jobId, 
-    agent_id, 
-    name, 
-    JSON.stringify(source_paths), 
-    exclude_paths ? JSON.stringify(exclude_paths) : '[]', 
-    destination_id, 
-    backup_type || 'full', 
-    cron_schedule, 
-    parseInt(retention_days) || 0
-  );
-  
-  // Notify agent to reload its cron schedule
-  io.to(`agent_${agent_id}`).emit('agent:reload_jobs');
-  res.status(201).json({ success: true });
+  let serializedSources;
+  if (normalizedBackupType === 'mysql' || normalizedBackupType === 'postgres') {
+    try {
+      const encryptedDbConf = normalizeDbConfigInput(
+        source_paths,
+        normalizedBackupType,
+        existingJob ? existingJob.source_paths : null
+      );
+      serializedSources = JSON.stringify(encryptedDbConf);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  } else {
+    if (
+      !Array.isArray(source_paths) ||
+      source_paths.length === 0 ||
+      !source_paths.every((p) => typeof p === 'string' && p.trim().length > 0 && !p.includes('\0') && !/[\r\n]/.test(p))
+    ) {
+      return res.status(400).json({ error: 'source_paths must be a non-empty array of valid path strings' });
+    }
+    serializedSources = JSON.stringify(source_paths.map((p) => p.trim()));
+  }
+
+  let serializedExcludes = '[]';
+  if (exclude_paths !== undefined && exclude_paths !== null) {
+    if (!Array.isArray(exclude_paths)) {
+      return res.status(400).json({ error: 'exclude_paths must be an array of strings' });
+    }
+    const cleanExcludes = [];
+    for (const p of exclude_paths) {
+      if (typeof p !== 'string' || p.includes('\0') || /[\r\n]/.test(p)) {
+        return res.status(400).json({ error: 'exclude_paths contains invalid path characters' });
+      }
+      if (p.trim()) cleanExcludes.push(p.trim());
+    }
+    serializedExcludes = JSON.stringify(cleanExcludes);
+  }
+
+  try {
+    db.prepare(`
+      INSERT OR REPLACE INTO backup_jobs (id, agent_id, name, source_paths, exclude_paths, destination_id, backup_type, cron_schedule, retention_days)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      jobId,
+      agent_id,
+      name.trim(),
+      serializedSources,
+      serializedExcludes,
+      destination_id,
+      normalizedBackupType,
+      cron_schedule.trim(),
+      retentionInt
+    );
+
+    io.to(`agent_${agent_id}`).emit('agent:reload_jobs');
+    res.status(201).json({ success: true, id: jobId });
+  } catch (err) {
+    res.status(400).json({ error: 'Failed to save job' });
+  }
 });
 
-app.delete('/api/jobs/:id', requireAdmin, (req, res) => {
+app.delete('/api/jobs/:id', strictLimiter, requireAdmin, (req, res) => {
   try {
     const { id } = req.params;
     const job = db.prepare('SELECT agent_id FROM backup_jobs WHERE id = ?').get(id);
@@ -927,12 +1409,12 @@ app.delete('/api/jobs/:id', requireAdmin, (req, res) => {
       io.to(`agent_${job.agent_id}`).emit('agent:reload_jobs');
     }
     res.json({ success: true });
-  } catch(err) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to delete job' });
   }
 });
 
-app.post('/api/jobs/:id/run', requireAdmin, (req, res) => {
+app.post('/api/jobs/:id/run', strictLimiter, requireAdmin, (req, res) => {
   try {
     const { id } = req.params;
     const job = db.prepare('SELECT agent_id FROM backup_jobs WHERE id = ?').get(id);
@@ -942,52 +1424,78 @@ app.post('/api/jobs/:id/run', requireAdmin, (req, res) => {
     } else {
       res.status(404).json({ error: 'Job not found' });
     }
-  } catch(err) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to trigger job' });
   }
 });
 
 app.get('/api/history', (req, res) => {
-  const history = db.prepare(`
-    SELECT h.*, j.name as job_name, j.backup_type, j.source_paths, j.exclude_paths, a.hostname as agent_hostname 
+  const rawHistory = db.prepare(`
+    SELECT h.*, j.name as job_name, j.backup_type, j.source_paths, j.exclude_paths, a.hostname as agent_hostname
     FROM backup_history h
     JOIN backup_jobs j ON h.job_id = j.id
     JOIN agents a ON j.agent_id = a.id
     ORDER BY h.start_time DESC LIMIT 50
   `).all();
-  res.json(history);
+  res.json(rawHistory.map(redactHistoryRow));
 });
 
-// Destinations API
+// ── Destinations APIs ─────────────────────────────────────────────────────────
+
 app.get('/api/destinations', (req, res) => {
-  const destinations = db.prepare('SELECT * FROM destinations').all();
-  res.json(destinations.map(d => {
-    const rawConfig = decrypt(d.config);
-    let parsedConfig = {};
-    if (rawConfig) {
+  res.json(getRedactedDestinations());
+});
+
+app.post('/api/destinations', strictLimiter, requireAdmin, (req, res) => {
+  const { id, name, type, config } = req.body || {};
+  if (typeof name !== 'string' || !name.trim() || name.trim().length > 64) {
+    return res.status(400).json({ error: 'Destination name must be 1-64 characters' });
+  }
+  if (typeof type !== 'string' || !ALLOWED_DEST_TYPES.has(type)) {
+    return res.status(400).json({ error: 'Destination type must be s3, ftp, sftp, or scp' });
+  }
+  if (!isPlainObject(config)) {
+    return res.status(400).json({ error: 'Destination config must be a JSON object' });
+  }
+
+  const sanitizedConfig = { ...config };
+  if (type === 's3') {
+    if (sanitizedConfig.endpoint) {
       try {
-        parsedConfig = JSON.parse(rawConfig);
-        // Redact secrets before sending to frontend
-        if (parsedConfig.secretAccessKey) parsedConfig.secretAccessKey = '********';
-        if (parsedConfig.password) parsedConfig.password = '********';
+        sanitizedConfig.endpoint = validateS3EndpointSyntax(sanitizedConfig.endpoint);
       } catch (err) {
-        console.error(`Failed to parse config for destination ${d.id}`);
+        return res.status(400).json({ error: err.message });
       }
-    } else {
-      console.error(`Decryption failed or returned null for destination ${d.id}`);
     }
-    return { ...d, config: parsedConfig };
-  }));
+    if (
+      typeof sanitizedConfig.region !== 'string' || !/^[a-z0-9-]+$/.test(sanitizedConfig.region) ||
+      typeof sanitizedConfig.bucket !== 'string' || !sanitizedConfig.bucket.trim() ||
+      typeof sanitizedConfig.accessKeyId !== 'string' || !sanitizedConfig.accessKeyId.trim() ||
+      typeof sanitizedConfig.secretAccessKey !== 'string' || !sanitizedConfig.secretAccessKey.trim()
+    ) {
+      return res.status(400).json({ error: 'Invalid S3 region, bucket, or credentials.' });
+    }
+  } else {
+    if (
+      typeof sanitizedConfig.host !== 'string' || !/^[a-zA-Z0-9.-]{1,253}$/.test(sanitizedConfig.host) ||
+      typeof sanitizedConfig.user !== 'string' || !sanitizedConfig.user.trim() ||
+      typeof sanitizedConfig.password !== 'string' || !sanitizedConfig.password
+    ) {
+      return res.status(400).json({ error: 'Valid host, username, and password are required.' });
+    }
+  }
+
+  const destId = typeof id === 'string' && /^dest_[a-zA-Z0-9_-]{1,64}$/.test(id) ? id : `dest_${crypto.randomUUID()}`;
+  try {
+    db.prepare('INSERT INTO destinations (id, name, type, config) VALUES (?, ?, ?, ?)')
+      .run(destId, name.trim(), type, encrypt(JSON.stringify(sanitizedConfig)));
+    res.status(201).json({ success: true, id: destId });
+  } catch (err) {
+    res.status(400).json({ error: 'Destination ID already exists or invalid data' });
+  }
 });
 
-app.post('/api/destinations', requireAdmin, (req, res) => {
-  const { id, name, type, config } = req.body;
-  const stmt = db.prepare(`INSERT INTO destinations (id, name, type, config) VALUES (?, ?, ?, ?)`);
-  stmt.run(id, name, type, encrypt(JSON.stringify(config)));
-  res.status(201).json({ success: true });
-});
-
-app.delete('/api/destinations/:id', requireAdmin, (req, res) => {
+app.delete('/api/destinations/:id', strictLimiter, requireAdmin, (req, res) => {
   const { id } = req.params;
   try {
     const inUse = db.prepare('SELECT COUNT(*) as count FROM backup_jobs WHERE destination_id = ?').get(id).count;
@@ -1003,68 +1511,124 @@ app.delete('/api/destinations/:id', requireAdmin, (req, res) => {
 });
 
 app.post('/api/destinations/verify', strictLimiter, requireAdmin, async (req, res) => {
-  const { type, config } = req.body;
+  const { type, config } = req.body || {};
+  if (typeof type !== 'string' || !ALLOWED_DEST_TYPES.has(type) || !isPlainObject(config)) {
+    return res.status(400).json({ success: false, error: 'Valid destination type and config object are required.' });
+  }
+
   if (type === 's3') {
+    if (
+      typeof config.region !== 'string' || !/^[a-z0-9-]+$/.test(config.region) ||
+      typeof config.bucket !== 'string' || !config.bucket.trim() ||
+      typeof config.accessKeyId !== 'string' || !config.accessKeyId.trim() ||
+      typeof config.secretAccessKey !== 'string' || !config.secretAccessKey.trim()
+    ) {
+      return res.status(400).json({ success: false, error: 'Invalid S3 region, bucket, or credentials.' });
+    }
     try {
       const s3Opts = {
         region: config.region,
         credentials: {
           accessKeyId: config.accessKeyId,
-          secretAccessKey: config.secretAccessKey
-        }
+          secretAccessKey: config.secretAccessKey,
+        },
       };
-      if (config.endpoint) {
-        let endpoint = config.endpoint.trim();
-        if (!/^https?:\/\//i.test(endpoint)) {
-          endpoint = `https://${endpoint}`;
-        }
-        s3Opts.endpoint = endpoint;
+      if (config.endpoint && typeof config.endpoint === 'string' && config.endpoint.trim()) {
+        s3Opts.endpoint = await assertSafeS3EndpointAsync(config.endpoint);
+        s3Opts.forcePathStyle = true;
       }
       const client = new S3Client(s3Opts);
       await client.send(new HeadBucketCommand({ Bucket: config.bucket }));
-      res.json({ success: true });
+      return res.json({ success: true });
     } catch (err) {
       console.error('[S3 Verify Error]', err.message);
-      res.status(400).json({ success: false, error: 'Could not connect to S3. Check your credentials, region, and bucket name.' });
+      return res.status(400).json({
+        success: false,
+        error: err.message.includes('not allowed') || err.message.includes('restricted')
+          ? err.message
+          : 'Could not connect to S3. Check your credentials, region, endpoint, and bucket name.',
+      });
     }
-  } else {
-    // Mock success for other types
-    res.json({ success: true });
   }
+
+  // Validate required FTP/SFTP/SCP fields
+  if (
+    typeof config.host !== 'string' || !/^[a-zA-Z0-9.-]{1,253}$/.test(config.host) ||
+    typeof config.user !== 'string' || !config.user.trim() ||
+    typeof config.password !== 'string' || !config.password
+  ) {
+    return res.status(400).json({ success: false, error: 'Valid host, username, and password are required.' });
+  }
+  if (type === 'sftp' || type === 'scp') {
+    const portNum = Number(config.port || 22);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return res.status(400).json({ success: false, error: 'Port must be between 1 and 65535.' });
+    }
+  }
+  return res.json({ success: true });
 });
 
-// Dynamic Install Script - uses trusted domain from DB, not req.headers.host
-app.get('/api/install.sh', (req, res) => {
-  // Read from trusted db setting; fallback to env var.
+// ── Dynamic Agent Installer & Bundles ─────────────────────────────────────────
+
+app.get('/api/install.sh', strictLimiter, (req, res) => {
   const configuredDomain = getSetting('domain') || process.env.DOMAIN || 'localhost';
-  const configuredPort  = process.env.PORT || '4000';
+  const configuredPort = process.env.PORT || '4000';
   const serverUrl = configuredDomain === 'localhost'
     ? `http://localhost:${configuredPort}`
     : `https://${configuredDomain}`;
 
   const installScript = `#!/bin/bash
-# AegisSight Agent Install Script v0.6.0
-if [ -z "$AGENT_ID" ] || [ -z "$AGENT_TOKEN" ]; then
+set -euo pipefail
+# AegisSight Agent Install Script v0.7.0
+if [ -z "\${AGENT_ID:-}" ] || [ -z "\${AGENT_TOKEN:-}" ]; then
   echo "Error: AGENT_ID and AGENT_TOKEN must be set as environment variables."
+  exit 1
+fi
+
+if ! [[ "$AGENT_ID" =~ ^[a-zA-Z0-9_-]{1,64}$ ]]; then
+  echo "Error: AGENT_ID contains invalid characters."
   exit 1
 fi
 
 echo "Installing AegisSight Agent: $AGENT_ID"
 mkdir -p /opt/aegissight-agent
+chmod 700 /opt/aegissight-agent
 cd /opt/aegissight-agent
 
 echo "Setting up Node.js environment..."
-npm init -y > /dev/null
-npm install socket.io-client axios node-cron archiver @aws-sdk/client-s3 @aws-sdk/lib-storage basic-ftp ssh2-sftp-client dotenv > /dev/null
+cat > package.json <<'PKGJSON'
+{
+  "name": "aegissight-agent",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1035.0",
+    "@aws-sdk/lib-storage": "^3.1035.0",
+    "axios": "^1.20.0",
+    "basic-ftp": "^6.2.4",
+    "dotenv": "^17.4.1",
+    "node-cron": "^4.2.1",
+    "socket.io-client": "^4.8.3",
+    "ssh2-sftp-client": "^12.1.1"
+  },
+  "overrides": {
+    "fast-xml-parser": ">=5.12.1",
+    "ws": ">=8.22.3"
+  }
+}
+PKGJSON
+npm install --omit=dev --no-fund > /dev/null
 
 echo "Downloading agent scripts..."
 curl -fsSL -H "Authorization: Bearer $AGENT_TOKEN" "\${AEGISSIGHT_URL:-${serverUrl}}/api/agent-bundle.js?agent_id=$AGENT_ID" -o agent.js
 curl -fsSL -H "Authorization: Bearer $AGENT_TOKEN" "\${AEGISSIGHT_URL:-${serverUrl}}/api/backup-bundle.js?agent_id=$AGENT_ID" -o backup.js
 
 echo "Creating .env..."
-echo "AEGISSIGHT_URL=\${AEGISSIGHT_URL:-${serverUrl}}" > .env
-echo "AGENT_ID=$AGENT_ID" >> .env
-echo "AGENT_TOKEN=$AGENT_TOKEN" >> .env
+(
+  umask 077
+  printf 'AEGISSIGHT_URL=%s\\nAGENT_ID=%s\\nAGENT_TOKEN=%s\\n' "\${AEGISSIGHT_URL:-${serverUrl}}" "$AGENT_ID" "$AGENT_TOKEN" > .env
+)
+chmod 600 .env
 
 NODE_PATH=$(command -v node || echo "/usr/bin/node")
 
@@ -1105,8 +1669,6 @@ fi
 });
 
 app.get('/api/agent-bundle.js', (req, res) => {
-  const fs = require('fs');
-  const path = require('path');
   const agentPath = fs.existsSync(path.join(__dirname, 'agent-app/agent.js'))
     ? path.join(__dirname, 'agent-app/agent.js')
     : path.join(__dirname, '../../agent-app/agent.js');
@@ -1115,14 +1677,14 @@ app.get('/api/agent-bundle.js', (req, res) => {
 });
 
 app.get('/api/backup-bundle.js', (req, res) => {
-  const fs = require('fs');
-  const path = require('path');
   const backupPath = fs.existsSync(path.join(__dirname, 'agent-app/backup.js'))
     ? path.join(__dirname, 'agent-app/backup.js')
     : path.join(__dirname, '../../agent-app/backup.js');
   res.setHeader('Content-Type', 'application/javascript');
   res.send(fs.readFileSync(backupPath, 'utf8'));
 });
+
+// ── Agent Lifecycle, History & Retention Helpers ──────────────────────────────
 
 function logAgentStatus(agentId, status) {
   try {
@@ -1142,7 +1704,7 @@ function recordDowntimeEvent(agentId, newStatus) {
   try {
     const current = db.prepare('SELECT status FROM agents WHERE id = ?').get(agentId);
     const oldStatus = current ? current.status : 'offline';
-    
+
     if (oldStatus === 'online' && newStatus === 'offline') {
       const openEvent = db.prepare('SELECT id FROM agent_downtime_events WHERE agent_id = ? AND end_time IS NULL').get(agentId);
       if (!openEvent) {
@@ -1171,20 +1733,16 @@ function cleanupExpiredBackups(jobId) {
     if (expired.length === 0) return;
 
     console.log(`Found ${expired.length} expired backups for job ${jobId} to clean up (Retention: ${job.retention_days} days).`);
-
     const destination = db.prepare('SELECT type, config FROM destinations WHERE id = ?').get(job.destination_id);
 
-    expired.forEach(item => {
-      // 1. Trigger deletion on the agent
-      if (destination) {
+    expired.forEach((item) => {
+      if (destination && isSafeArchiveName(item.archive_name)) {
         io.to(`agent_${job.agent_id}`).emit('agent:delete_archive', {
           archive_name: item.archive_name,
           dest_type: destination.type,
-          dest_config: decrypt(destination.config)
+          dest_config: decrypt(destination.config),
         });
       }
-
-      // 2. Delete history record
       db.prepare('DELETE FROM backup_history WHERE id = ?').run(item.id);
       console.log(`Cleaned up expired backup history record: ${item.id} / ${item.archive_name}`);
     });
@@ -1193,205 +1751,240 @@ function cleanupExpiredBackups(jobId) {
   }
 }
 
-// WebSocket for Agent Communications
+// ── WebSocket Authentication & Events ─────────────────────────────────────────
+
 io.use((socket, next) => {
   let sessionId;
   if (socket.request.headers.cookie) {
     const cookies = cookie.parse(socket.request.headers.cookie);
     sessionId = cookies.aegissight_session;
   }
-  
-  if (sessionId) {
-    const session = db.prepare('SELECT user_id FROM sessions WHERE id = ?').get(sessionId);
+
+  if (sessionId && typeof sessionId === 'string') {
+    const session = db.prepare(
+      "SELECT user_id FROM sessions WHERE id = ? AND created_at > datetime('now', '-24 hours')"
+    ).get(sessionId);
     if (session) {
-      socket.isDashboard = true;
-      return next();
+      const user = db.prepare('SELECT id, role FROM users WHERE id = ?').get(session.user_id);
+      if (user) {
+        socket.isDashboard = true;
+        socket.userId = user.id;
+        socket.userRole = user.role;
+        return next();
+      }
     }
   }
 
-  const token = socket.handshake.auth.token;
-  const agentId = socket.handshake.auth.agent_id;
-  
-  if (agentId && token) {
+  const token = socket.handshake.auth?.token;
+  const agentId = socket.handshake.auth?.agent_id;
+
+  if (typeof agentId === 'string' && typeof token === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(agentId)) {
     const agent = db.prepare('SELECT token_hash FROM agents WHERE id = ?').get(agentId);
-    if (agent && agent.token_hash && verifyPassword(token, agent.token_hash)) {
+    if (agent && agent.token_hash && verifyAgentToken(token, agent.token_hash)) {
       socket.isAgent = true;
       socket.agentId = agentId;
       return next();
     }
   }
 
-  return next(new Error('Authentication error'));
+  next(new Error('Authentication error'));
 });
 
 io.on('connection', (socket) => {
-  console.log('A client connected:', socket.id, socket.isDashboard ? '[Dashboard]' : '[Agent]', socket.agentId || '');
+  console.log('Client connected:', socket.id, socket.isAgent ? `(Agent: ${socket.agentId})` : '(Dashboard)');
 
   if (socket.isAgent && socket.agentId) {
     socket.join(`agent_${socket.agentId}`);
   }
 
   socket.on('agent:register', (data) => {
-    if (!socket.isAgent || socket.agentId !== data.id) return;
-    
-    // data: { id, hostname, ip_address, platform }
+    if (!socket.isAgent || !isPlainObject(data) || data.id !== socket.agentId) return;
+
+    const payload = {
+      id: socket.agentId,
+      hostname: typeof data.hostname === 'string' ? data.hostname.slice(0, 255) : 'unknown',
+      ip_address: typeof data.ip_address === 'string' ? data.ip_address.slice(0, 64) : 'unknown',
+      platform: typeof data.platform === 'string' ? data.platform.slice(0, 64) : 'unknown',
+    };
+
     const stmt = db.prepare(`
       INSERT INTO agents (id, hostname, ip_address, platform, status, last_seen)
       VALUES (@id, @hostname, @ip_address, @platform, 'online', CURRENT_TIMESTAMP)
-      ON CONFLICT(id) DO UPDATE SET 
+      ON CONFLICT(id) DO UPDATE SET
         status = 'online',
         hostname = @hostname,
         ip_address = @ip_address,
         platform = @platform,
         last_seen = CURRENT_TIMESTAMP
     `);
-    
+
     try {
-      recordDowntimeEvent(data.id, 'online');
-      stmt.run(data);
-      console.log(`Agent ${data.hostname} (${data.id}) registered/heartbeat.`);
-      logAgentStatus(data.id, 'online');
-      // Emit update to dashboard
+      recordDowntimeEvent(payload.id, 'online');
+      stmt.run(payload);
+      logAgentStatus(payload.id, 'online');
+      console.log(`Agent ${payload.hostname} (${payload.id}) registered/heartbeat.`);
       io.emit('dashboard:agents_updated');
-    } catch(err) {
+    } catch (err) {
       console.error('Error registering agent:', err);
     }
   });
 
   socket.on('agent:telemetry', (data) => {
-    if (!socket.isAgent || socket.agentId !== data.id) return;
-    
-    const current = db.prepare('SELECT status FROM agents WHERE id = ?').get(data.id);
-    if (current && current.status !== 'online') {
-      recordDowntimeEvent(data.id, 'online');
-      db.prepare("UPDATE agents SET status = 'online' WHERE id = ?").run(data.id);
-    }
-    
-    // data: { id, cpu_load, ram_usage, uptime }
-    const stmt = db.prepare(`
-      UPDATE agents SET 
-        cpu_load = @cpu_load, 
-        ram_usage = @ram_usage, 
-        uptime = @uptime,
-        last_seen = CURRENT_TIMESTAMP
-      WHERE id = @id
-    `);
+    if (!socket.isAgent || !isPlainObject(data) || data.id !== socket.agentId) return;
+
+    const payload = {
+      id: socket.agentId,
+      cpu_load: data.cpu_load !== undefined && data.cpu_load !== null ? String(data.cpu_load).slice(0, 32) : null,
+      ram_usage: data.ram_usage !== undefined && data.ram_usage !== null ? String(data.ram_usage).slice(0, 32) : null,
+      uptime: Number.isFinite(Number(data.uptime)) ? Math.floor(Number(data.uptime)) : null,
+    };
+
     try {
-      stmt.run(data);
-      logAgentStatus(data.id, 'online');
+      const current = db.prepare('SELECT status, hostname FROM agents WHERE id = ?').get(payload.id);
+      if (current && current.status !== 'online') {
+        recordDowntimeEvent(payload.id, 'online');
+        db.prepare("UPDATE agents SET status = 'online' WHERE id = ?").run(payload.id);
+      }
+
+      db.prepare(`
+        UPDATE agents SET
+          cpu_load = @cpu_load,
+          ram_usage = @ram_usage,
+          uptime = @uptime,
+          last_seen = CURRENT_TIMESTAMP
+        WHERE id = @id
+      `).run(payload);
+
+      logAgentStatus(payload.id, 'online');
       io.emit('dashboard:agents_updated');
 
-      // Dispatch load alerts
-      const agent = db.prepare('SELECT hostname FROM agents WHERE id = ?').get(data.id);
-      const hostname = agent ? agent.hostname : data.id;
-      checkTelemetryAlerts(data.id, hostname, data.cpu_load, data.ram_usage);
-    } catch(err) {
+      const hostname = current?.hostname || payload.id;
+      checkTelemetryAlerts(payload.id, hostname, payload.cpu_load, payload.ram_usage);
+    } catch (err) {
       console.error('Error updating agent telemetry:', err);
     }
   });
 
   socket.on('agent:job_status', (data) => {
-    // data: { history_id, job_id, status, progress, file_size, logs, archive_name }
+    if (!socket.isAgent || !isPlainObject(data)) return;
+
     const { history_id, job_id, status, progress, file_size, logs, archive_name } = data;
-    
-    // Verify job belongs to this agent
-    if (socket.isAgent) {
-       const job = db.prepare('SELECT agent_id FROM backup_jobs WHERE id = ?').get(job_id);
-       if (!job || job.agent_id !== socket.agentId) return;
-    }
-    
-    // Check if history exists
-    const exists = db.prepare('SELECT id, status FROM backup_history WHERE id = ?').get(history_id);
-    if (!exists) {
-      db.prepare(`
-        INSERT INTO backup_history (id, job_id, status, progress, file_size, logs, archive_name)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(history_id, job_id, status, progress, file_size, logs, archive_name || null);
+    if (typeof history_id !== 'string' || !history_id || history_id.length > 128) return;
+    if (typeof job_id !== 'string' || !job_id || job_id.length > 128) return;
+    if (!['running', 'success', 'failed'].includes(status)) return;
 
-      if (status === 'running') {
-        const job = db.prepare('SELECT name FROM backup_jobs WHERE id = ?').get(job_id);
-        const agent = db.prepare('SELECT hostname FROM agents WHERE id = (SELECT agent_id FROM backup_jobs WHERE id = ?)').get(job_id);
-        const jobName = job ? job.name : 'Unknown Job';
-        const hostname = agent ? agent.hostname : 'Unknown Agent';
+    const job = db.prepare('SELECT agent_id, name FROM backup_jobs WHERE id = ?').get(job_id);
+    if (!job || job.agent_id !== socket.agentId) return;
 
-        sendNotification(
-          `Backup Job Started: ${jobName}`,
-          `Backup job "${jobName}" has started running on agent "${hostname}".`
-        );
-      }
-    } else {
-      let query = `UPDATE backup_history SET status = ?, progress = ?, logs = ?`;
-      const params = [status, progress, logs];
-      if (status === 'success' || status === 'failed') {
-        query += `, end_time = CURRENT_TIMESTAMP`;
-      }
-      if (file_size) {
-        query += `, file_size = ?`;
-        params.push(file_size);
-      }
-      if (archive_name) {
-        query += `, archive_name = ?`;
-        params.push(archive_name);
-      }
-      query += ` WHERE id = ?`;
-      params.push(history_id);
-      db.prepare(query).run(...params);
+    const safeProgress = Number.isFinite(Number(progress)) ? Math.max(0, Math.min(100, Math.round(Number(progress)))) : 0;
+    const safeFileSize = Number.isFinite(Number(file_size)) ? Math.max(0, Math.floor(Number(file_size))) : null;
+    const safeLogs = typeof logs === 'string' ? logs.slice(0, 4000) : '';
+    const safeArchive = isSafeArchiveName(archive_name) ? archive_name : null;
 
-      // Check if job transitioned to completion
-      if (exists.status === 'running' && (status === 'success' || status === 'failed')) {
-        const job = db.prepare('SELECT name FROM backup_jobs WHERE id = ?').get(job_id);
-        const agent = db.prepare('SELECT hostname FROM agents WHERE id = (SELECT agent_id FROM backup_jobs WHERE id = ?)').get(job_id);
-        const jobName = job ? job.name : 'Unknown Job';
-        const hostname = agent ? agent.hostname : 'Unknown Agent';
+    try {
+      const exists = db.prepare('SELECT id, job_id, status FROM backup_history WHERE id = ?').get(history_id);
+      const agent = db.prepare('SELECT hostname FROM agents WHERE id = ?').get(socket.agentId);
+      const hostname = agent ? agent.hostname : socket.agentId;
 
-        if (status === 'success') {
+      if (!exists) {
+        db.prepare(`
+          INSERT INTO backup_history (id, job_id, status, progress, file_size, logs, archive_name)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(history_id, job_id, status, safeProgress, safeFileSize, safeLogs, safeArchive);
+
+        if (status === 'running') {
           sendNotification(
-            `Backup Job Succeeded: ${jobName}`,
-            `Backup job "${jobName}" completed successfully on agent "${hostname}".\nArchive: ${archive_name || 'N/A'} (${file_size ? (file_size / 1024 / 1024).toFixed(2) + ' MB' : 'N/A'}).`
-          );
-          cleanupExpiredBackups(job_id);
-        } else {
-          sendNotification(
-            `Backup Job FAILED: ${jobName}`,
-            `Backup job "${jobName}" failed on agent "${hostname}".\nLogs:\n${logs || 'No log details available.'}`
+            `Backup Job Started: ${job.name}`,
+            `Backup job "${job.name}" has started running on agent "${hostname}".`
           );
         }
+      } else {
+        if (exists.job_id !== job_id) {
+          console.warn(`[Security] Agent ${socket.agentId} attempted cross-job history update for ${history_id}`);
+          return;
+        }
+        let query = 'UPDATE backup_history SET status = ?, progress = ?, logs = ?';
+        const params = [status, safeProgress, safeLogs];
+        if (status === 'success' || status === 'failed') {
+          query += ', end_time = CURRENT_TIMESTAMP';
+        }
+        if (safeFileSize !== null) {
+          query += ', file_size = ?';
+          params.push(safeFileSize);
+        }
+        if (safeArchive) {
+          query += ', archive_name = ?';
+          params.push(safeArchive);
+        }
+        query += ' WHERE id = ? AND job_id = ?';
+        params.push(history_id, job_id);
+        db.prepare(query).run(...params);
+
+        if (exists.status === 'running' && (status === 'success' || status === 'failed')) {
+          if (status === 'success') {
+            sendNotification(
+              `Backup Job Succeeded: ${job.name}`,
+              `Backup job "${job.name}" completed successfully on agent "${hostname}".\nArchive: ${safeArchive || 'N/A'} (${safeFileSize ? (safeFileSize / 1024 / 1024).toFixed(2) + ' MB' : 'N/A'}).`
+            );
+            cleanupExpiredBackups(job_id);
+          } else {
+            sendNotification(
+              `Backup Job FAILED: ${job.name}`,
+              `Backup job "${job.name}" failed on agent "${hostname}".\nLogs:\n${safeLogs || 'No log details available.'}`
+            );
+          }
+        }
       }
+
+      io.emit('dashboard:history_updated', {
+        history_id,
+        job_id,
+        status,
+        progress: safeProgress,
+        file_size: safeFileSize,
+        logs: safeLogs,
+        archive_name: safeArchive,
+      });
+    } catch (err) {
+      console.error('Error recording job status:', err);
     }
-    
-    io.emit('dashboard:history_updated', data);
   });
 
   socket.on('agent:restore_status', (data) => {
-    // Provenance check: only allow agents to report restore status
-    if (!socket.isAgent) {
-      console.warn(`[Security] Unauthorized restore status update attempt from socket ${socket.id}`);
+    if (!socket.isAgent || !isPlainObject(data)) {
+      console.warn(`[Security] Unauthorized or malformed restore status update attempt from socket ${socket.id}`);
       return;
     }
 
+    if (typeof data.restore_id !== 'string') return;
     const restoreInfo = activeRestores.get(data.restore_id);
     if (!restoreInfo) {
       console.warn(`[Security] Unknown restore_id ${data.restore_id} reported by agent ${socket.agentId}`);
       return;
     }
+
     if (restoreInfo.agentId !== socket.agentId) {
-      console.warn(`[Security] Agent ${socket.agentId} attempted to forge restore status for ${data.restore_id}`);
+      console.warn(`[Security] Cross-agent restore_status forgery attempted by ${socket.agentId} for restore ${data.restore_id}`);
       return;
     }
 
-    // Scope restore status only to the dashboard socket that triggered it,
-    // otherwise fall back to broadcasting to all authenticated dashboards.
+    const sanitizedPayload = {
+      restore_id: data.restore_id,
+      status: ['running', 'success', 'failed'].includes(data.status) ? data.status : 'running',
+      progress: Number.isFinite(Number(data.progress)) ? Math.max(0, Math.min(100, Math.round(Number(data.progress)))) : 0,
+      logs: typeof data.logs === 'string' ? data.logs.slice(0, 4000) : '',
+    };
+
     const { triggerSocketId } = restoreInfo;
     if (triggerSocketId) {
-      io.to(triggerSocketId).emit('dashboard:restore_status', data);
+      io.to(triggerSocketId).emit('dashboard:restore_status', sanitizedPayload);
     } else {
-      // Fallback: emit only to dashboard sockets (not agents)
       for (const [, sock] of io.sockets.sockets) {
-        if (sock.isDashboard) sock.emit('dashboard:restore_status', data);
+        if (sock.isDashboard) sock.emit('dashboard:restore_status', sanitizedPayload);
       }
     }
 
-    if (data.status === 'success' || data.status === 'failed') {
+    if (sanitizedPayload.status === 'success' || sanitizedPayload.status === 'failed') {
       activeRestores.delete(data.restore_id);
     }
   });
@@ -1411,7 +2004,7 @@ io.on('connection', (socket) => {
           `Agent Server Offline: ${hostname}`,
           `The server connection for agent "${hostname}" (${socket.agentId}) was lost.`
         );
-      } catch(err) {
+      } catch (err) {
         console.error('Error marking agent offline:', err);
       }
     }
@@ -1422,7 +2015,7 @@ io.on('connection', (socket) => {
 setInterval(() => {
   try {
     const staleAgents = db.prepare(`
-      SELECT id, hostname FROM agents 
+      SELECT id, hostname FROM agents
       WHERE status = 'online' AND last_seen < datetime('now', '-30 seconds')
     `).all();
 
@@ -1444,9 +2037,18 @@ setInterval(() => {
   } catch (err) {
     console.error('Error checking stale agents:', err);
   }
-}, 30000);
+}, 30000).unref();
+
+// Global Express error handler — avoids leaking stack traces in responses
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON request body' });
+  }
+  console.error('[Express Error]', err);
+  res.status(err?.status || 500).json({ error: 'Internal server error' });
+});
 
 const PORT = process.env.PORT || 4000;
 server.listen(PORT, () => {
-  console.log(`AegisSight backend running on port ${PORT}`);
+  console.log(`Master backend running on port ${PORT}`);
 });

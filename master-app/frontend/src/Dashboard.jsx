@@ -1,515 +1,616 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { apiFetch } from './api';
 import { io } from 'socket.io-client';
 import { formatDistanceToNow } from 'date-fns';
-import { useNavigate } from 'react-router-dom';
 import {
-  Box, Grid, Card, CardContent, Typography, Button, Paper,
-  Table, TableBody, TableCell, TableContainer, TableHead, TableRow,
-  Chip, LinearProgress, CircularProgress, useTheme, IconButton, Tooltip, Dialog, DialogTitle, DialogContent, DialogActions, TextField
+  Box, Grid, Card, CardContent, Typography, Table, TableBody,
+  TableCell, TableContainer, TableHead, TableRow, Chip, LinearProgress,
+  Button, Paper, CircularProgress, useTheme, useMediaQuery, Tooltip,
+  IconButton, Dialog, DialogTitle, DialogContent, DialogActions, TextField,
+  Stack, Divider
 } from '@mui/material';
 import {
   Dns as ServerIcon,
-  Analytics as ActivityIcon,
   CheckCircle as CheckCircleIcon,
   Cancel as CancelIcon,
+  Backup as BackupIcon,
   AccessTime as ClockIcon,
-  Autorenew as AutorenewIcon,
+  Visibility as ViewIcon,
   Edit as EditIcon,
-  Warning as WarningIcon
+  Schedule as ScheduleIcon
 } from '@mui/icons-material';
-
-const API_URL = "/api";
 
 function formatUptime(seconds) {
   if (!seconds) return 'N/A';
   const d = Math.floor(seconds / (3600 * 24));
   const h = Math.floor((seconds % (3600 * 24)) / 3600);
   const m = Math.floor((seconds % 3600) / 60);
-  
-  if (d > 0) return `${d}d ${h}h`;
-  if (h > 0) return `${h}h ${m}m`;
-  return `${m}m`;
+  return `${d > 0 ? `${d}d ` : ''}${h}h ${m}m`;
+}
+
+function KpiCard({ title, value, color = 'text.primary', icon }) {
+  const theme = useTheme();
+  return (
+    <Card sx={{ height: '100%' }}>
+      <CardContent sx={{ p: 2, '&:last-child': { pb: 2 } }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1 }}>
+          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
+            {title}
+          </Typography>
+          <Box
+            sx={{
+              p: 0.65,
+              borderRadius: '8px',
+              bgcolor: theme.palette.mode === 'dark' ? 'rgba(255,255,255,0.05)' : 'rgba(15,23,42,0.04)',
+              color,
+              display: 'flex',
+            }}
+          >
+            {icon}
+          </Box>
+        </Box>
+        <Typography variant="h4" sx={{ fontWeight: 800, color, lineHeight: 1.1 }}>
+          {value}
+        </Typography>
+      </CardContent>
+    </Card>
+  );
+}
+
+function StatusChip({ status }) {
+  const safeStatus = String(status || 'unknown');
+  let color = 'default';
+  if (safeStatus === 'online' || safeStatus === 'success') color = 'success';
+  if (safeStatus === 'offline' || safeStatus === 'failed') color = 'error';
+  if (safeStatus === 'running') color = 'primary';
+
+  return <Chip label={safeStatus.toUpperCase()} color={color} size="small" variant="outlined" />;
+}
+
+function LivenessBars({ statusHistory = [], compact = false }) {
+  const theme = useTheme();
+  const totalBlocks = 24;
+  const paddingCount = Math.max(0, totalBlocks - statusHistory.length);
+  const blocks = [];
+
+  for (let i = 0; i < paddingCount; i++) {
+    blocks.push({ hour: 'N/A', status: 'unknown' });
+  }
+  statusHistory.forEach((h) => {
+    let formattedHour = 'Unknown';
+    try {
+      formattedHour = new Date(h.hour_bucket + 'Z').toLocaleString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      formattedHour = 'Unknown';
+    }
+    blocks.push({ hour: formattedHour, status: h.status });
+  });
+
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'center', gap: compact ? 0.35 : 0.25 }}>
+      {blocks.map((b, idx) => {
+        let color = theme.palette.mode === 'dark' ? '#334155' : '#cbd5e1';
+        if (b.status === 'online') color = theme.palette.success.main;
+        if (b.status === 'offline') color = theme.palette.error.main;
+
+        return (
+          <Tooltip
+            key={idx}
+            title={b.status === 'unknown' ? 'No data' : `${b.hour}: ${b.status.toUpperCase()}`}
+            arrow
+          >
+            <Box
+              sx={{
+                flex: compact ? 1 : 'none',
+                width: compact ? 'auto' : 4,
+                height: compact ? 14 : 16,
+                bgcolor: color,
+                borderRadius: '2px',
+              }}
+            />
+          </Tooltip>
+        );
+      })}
+    </Box>
+  );
 }
 
 export default function Dashboard() {
   const [agents, setAgents] = useState([]);
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [stats, setStats] = useState({ online: 0, jobsRunning: 0, totalSuccess: 0, totalFailed: 0, downtimeCount: 0 });
-  const navigate = useNavigate();
-  const theme = useTheme();
-
-  // Rename states
+  const [serverTime, setServerTime] = useState(null);
   const [renameOpen, setRenameOpen] = useState(false);
-  const [renameTargetId, setRenameTargetId] = useState('');
+  const [renameTarget, setRenameTarget] = useState(null);
   const [newName, setNewName] = useState('');
 
-  const [downtimeEvents, setDowntimeEvents] = useState([]);
+  const navigate = useNavigate();
+  const theme = useTheme();
+  const isMobile = useMediaQuery(theme.breakpoints.down('md'));
+  const fetchTimeoutRef = useRef(null);
 
-  function formatDowntimeDuration(start, end) {
-    const startTime = new Date(start + 'Z');
-    const endTime = end ? new Date(end + 'Z') : new Date();
-    const diffMs = endTime - startTime;
-    const diffSecs = Math.floor(diffMs / 1000);
-    if (diffSecs < 60) return `${diffSecs}s`;
-    const diffMins = Math.floor(diffSecs / 60);
-    if (diffMins < 60) return `${diffMins}m ${diffSecs % 60}s`;
-    const diffHours = Math.floor(diffMins / 60);
-    return `${diffHours}h ${diffMins % 60}m`;
-  }
-
-  const handleRenameSubmit = async (e) => {
-    e.preventDefault();
+  const fetchSummary = useCallback(async (silent = false) => {
     try {
-      const res = await apiFetch(`${API_URL}/agents/${renameTargetId}/rename`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: newName })
-      });
+      if (!silent) setLoading(true);
+      const res = await apiFetch('/api/dashboard/summary');
       if (res.ok) {
-        setRenameOpen(false);
-        fetchData();
+        const data = await res.json();
+        if (Array.isArray(data.agents)) setAgents(data.agents);
+        if (Array.isArray(data.history)) setHistory(data.history);
+        if (data.server_time) setServerTime(data.server_time);
       }
-    } catch(err) {
-      console.error(err);
+    } catch (e) {
+      console.error('Failed to fetch dashboard summary:', e);
+    } finally {
+      if (!silent) setLoading(false);
     }
-  };
-
-  const renderMiniTimeline = (statusHistory, currentStatus) => {
-    const totalBlocks = 24;
-    const historyBlocks = statusHistory || [];
-    const paddingCount = Math.max(0, totalBlocks - historyBlocks.length);
-    const blocks = [];
-    for (let i = 0; i < paddingCount; i++) {
-      blocks.push({ status: 'unknown', hour: 'N/A' });
-    }
-    historyBlocks.forEach((h) => {
-      let formattedHour = 'N/A';
-      try {
-        const dateObj = new Date(h.hour_bucket + 'Z');
-        formattedHour = dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      } catch (e) {}
-      blocks.push({ status: h.status, hour: formattedHour });
-    });
-
-    return (
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.35 }}>
-        {blocks.map((b, idx) => {
-          let color = theme.palette.mode === 'dark' ? '#334155' : '#cbd5e1';
-          if (b.status === 'online') color = '#10b981';
-          if (b.status === 'offline') color = '#ef4444';
-          return (
-            <Tooltip key={idx} title={b.status === 'unknown' ? 'No data' : `${b.hour}: ${b.status.toUpperCase()}`} arrow>
-              <Box sx={{ width: 6, height: 16, bgcolor: color, borderRadius: '1.5px' }} />
-            </Tooltip>
-          );
-        })}
-      </Box>
-    );
-  };
+  }, []);
 
   useEffect(() => {
-    fetchData();
+    let active = true;
+    const init = async () => {
+      await Promise.resolve();
+      if (active) fetchSummary();
+    };
+    init();
     const socket = io({ withCredentials: true });
-    
-    let fetchTimeout;
+
     const throttledFetch = () => {
-      if (fetchTimeout) return;
-      fetchData(true);
-      fetchTimeout = setTimeout(() => {
-        fetchTimeout = null;
+      if (fetchTimeoutRef.current) return;
+      fetchSummary(true);
+      fetchTimeoutRef.current = setTimeout(() => {
+        fetchTimeoutRef.current = null;
       }, 2000);
     };
 
     socket.on('dashboard:agents_updated', throttledFetch);
     socket.on('dashboard:history_updated', throttledFetch);
-    
-    socket.on('dashboard:metrics_updated', (data) => {
-      setAgents(prev => prev.map(a => 
-        a.id === data.id ? { 
-          ...a, 
-          uptime: data.uptime,
-          last_seen: new Date().toISOString().replace('T', ' ').slice(0, 19) 
-        } : a
-      ));
-    });
 
     return () => {
+      active = false;
       socket.disconnect();
-      if (fetchTimeout) clearTimeout(fetchTimeout);
+      if (fetchTimeoutRef.current) {
+        clearTimeout(fetchTimeoutRef.current);
+        fetchTimeoutRef.current = null;
+      }
     };
-  }, []);
+  }, [fetchSummary]);
 
-  const fetchData = async (silent = false) => {
+  const handleRenameClick = (e, agent) => {
+    e.stopPropagation();
+    setRenameTarget(agent);
+    setNewName(agent.name || '');
+    setRenameOpen(true);
+  };
+
+  const handleRenameSubmit = async (e) => {
+    e.preventDefault();
+    if (!renameTarget) return;
     try {
-      if (!silent) setLoading(true);
-      const res = await apiFetch(`${API_URL}/dashboard/summary`);
+      const res = await apiFetch(`/api/agents/${renameTarget.id}/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newName }),
+      });
       if (res.ok) {
-        const data = await res.json();
-        if (data && Array.isArray(data.agents)) setAgents(data.agents);
-        if (data && Array.isArray(data.history)) setHistory(data.history);
-        if (data && Array.isArray(data.downtime)) setDowntimeEvents(data.downtime);
-        
-        if (data && Array.isArray(data.agents) && Array.isArray(data.history)) {
-          setStats({
-            online: data.agents.filter(a => a.status === 'online').length,
-            jobsRunning: data.history.filter(h => h.status === 'running').length,
-            totalSuccess: data.history.filter(h => h.status === 'success').length,
-            totalFailed: data.history.filter(h => h.status === 'failed').length,
-            downtimeCount: Array.isArray(data.downtime) ? data.downtime.length : 0
-          });
-        }
+        setRenameOpen(false);
+        fetchSummary(true);
       }
     } catch (err) {
-      console.error(err);
-    } finally {
-      if (!silent) setLoading(false);
+      console.error('Rename failed:', err);
     }
   };
 
-  const getStatusChip = (status) => {
-    let color = 'default';
-    if (status === 'online' || status === 'success') color = 'success';
-    if (status === 'offline' || status === 'failed') color = 'error';
-    if (status === 'running') color = 'primary';
-    
+  const onlineAgents = agents.filter((a) => a.status === 'online').length;
+  const offlineAgents = agents.length - onlineAgents;
+  const successfulBackups = history.filter((h) => h.status === 'success').length;
+  const failedBackups = history.filter((h) => h.status === 'failed').length;
+
+  if (loading) {
     return (
-      <Chip 
-        label={status.toUpperCase()} 
-        color={color} 
-        size="small" 
-        variant="outlined"
-        sx={{ fontWeight: 600, borderRadius: '6px' }}
-      />
+      <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: 260, gap: 1.5 }}>
+        <CircularProgress size={30} />
+        <Typography variant="body2" color="text.secondary">
+          Synchronizing fleet telemetry...
+        </Typography>
+      </Box>
     );
-  };
+  }
 
   return (
     <Box>
-      {/* KPI Cards Row */}
-      <Grid container spacing={3} sx={{ mb: 4 }}>
-        <Grid item xs={12} sm={6} md={2.4}>
-          <Card>
-            <CardContent sx={{ display: 'flex', alignItems: 'center', gap: 2, py: 2.5 }}>
-              <ServerIcon sx={{ fontSize: 36, color: 'primary.main' }} />
-              <Box>
-                <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                  Active Agents
-                </Typography>
-                <Typography variant="h5" sx={{ fontWeight: 700, mt: 0.5, color: theme.palette.mode === 'dark' ? '#fff' : 'text.primary' }}>
-                  {stats.online}
-                </Typography>
-              </Box>
-            </CardContent>
-          </Card>
+      {/* Header Row */}
+      <Box
+        sx={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: { xs: 'flex-start', sm: 'center' },
+          flexDirection: { xs: 'column', sm: 'row' },
+          gap: 1.5,
+          mb: 2.5,
+        }}
+      >
+        <Box>
+          <Typography variant="h5" sx={{ fontWeight: 700 }}>
+            Infrastructure Overview
+          </Typography>
+          <Typography variant="body2" color="text.secondary">
+            Real-time server health and backup execution status
+          </Typography>
+        </Box>
+        {serverTime && (
+          <Chip
+            icon={<ScheduleIcon sx={{ fontSize: '15px !important' }} />}
+            label={`Server Time: ${new Date(serverTime).toLocaleTimeString()}`}
+            variant="outlined"
+            sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.75rem' }}
+          />
+        )}
+      </Box>
+
+      {/* KPI Metrics Row */}
+      <Grid container spacing={2} sx={{ mb: 3 }}>
+        <Grid size={{ xs: 6, sm: 4, md: 2.4 }}>
+          <KpiCard
+            title="Enrolled Servers"
+            value={agents.length}
+            color="primary.main"
+            icon={<ServerIcon fontSize="small" />}
+          />
         </Grid>
-        <Grid item xs={12} sm={6} md={2.4}>
-          <Card>
-            <CardContent sx={{ display: 'flex', alignItems: 'center', gap: 2, py: 2.5 }}>
-              <ActivityIcon sx={{ fontSize: 36, color: '#eab308' }} />
-              <Box>
-                <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                  Running Jobs
-                </Typography>
-                <Typography variant="h5" sx={{ fontWeight: 700, mt: 0.5, color: theme.palette.mode === 'dark' ? '#fff' : 'text.primary' }}>
-                  {stats.jobsRunning}
-                </Typography>
-              </Box>
-            </CardContent>
-          </Card>
+        <Grid size={{ xs: 6, sm: 4, md: 2.4 }}>
+          <KpiCard
+            title="Online"
+            value={onlineAgents}
+            color="success.main"
+            icon={<CheckCircleIcon fontSize="small" />}
+          />
         </Grid>
-        <Grid item xs={12} sm={6} md={2.4}>
-          <Card>
-            <CardContent sx={{ display: 'flex', alignItems: 'center', gap: 2, py: 2.5 }}>
-              <CheckCircleIcon sx={{ fontSize: 36, color: '#10b981' }} />
-              <Box>
-                <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                  Successful Backups
-                </Typography>
-                <Typography variant="h5" sx={{ fontWeight: 700, mt: 0.5, color: theme.palette.mode === 'dark' ? '#fff' : 'text.primary' }}>
-                  {stats.totalSuccess}
-                </Typography>
-              </Box>
-            </CardContent>
-          </Card>
+        <Grid size={{ xs: 6, sm: 4, md: 2.4 }}>
+          <KpiCard
+            title="Offline"
+            value={offlineAgents}
+            color="error.main"
+            icon={<CancelIcon fontSize="small" />}
+          />
         </Grid>
-        <Grid item xs={12} sm={6} md={2.4}>
-          <Card>
-            <CardContent sx={{ display: 'flex', alignItems: 'center', gap: 2, py: 2.5 }}>
-              <CancelIcon sx={{ fontSize: 36, color: 'error.main' }} />
-              <Box>
-                <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                  Failed Backups
-                </Typography>
-                <Typography variant="h5" sx={{ fontWeight: 700, mt: 0.5, color: theme.palette.mode === 'dark' ? '#fff' : 'text.primary' }}>
-                  {stats.totalFailed}
-                </Typography>
-              </Box>
-            </CardContent>
-          </Card>
+        <Grid size={{ xs: 6, sm: 6, md: 2.4 }}>
+          <KpiCard
+            title="Completed Runs"
+            value={successfulBackups}
+            color="success.main"
+            icon={<BackupIcon fontSize="small" />}
+          />
         </Grid>
-        <Grid item xs={12} sm={6} md={2.4}>
-          <Card 
-            sx={{ cursor: 'pointer', '&:hover': { bgcolor: theme.palette.mode === 'dark' ? 'rgba(239, 68, 68, 0.05)' : 'rgba(239, 68, 68, 0.02)' } }}
-            onClick={() => navigate('/events')}
-          >
-            <CardContent sx={{ display: 'flex', alignItems: 'center', gap: 2, py: 2.5 }}>
-              <WarningIcon sx={{ fontSize: 36, color: '#ef4444' }} />
-              <Box>
-                <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                  Server Outages
-                </Typography>
-                <Typography variant="h5" sx={{ fontWeight: 700, mt: 0.5, color: '#ef4444' }}>
-                  {stats.downtimeCount}
-                </Typography>
-              </Box>
-            </CardContent>
-          </Card>
+        <Grid size={{ xs: 12, sm: 6, md: 2.4 }}>
+          <KpiCard
+            title="Failed Runs"
+            value={failedBackups}
+            color="error.main"
+            icon={<CancelIcon fontSize="small" />}
+          />
         </Grid>
       </Grid>
 
-      {/* Servers Overview Table */}
-      <Card sx={{ mb: 4 }}>
-        <CardContent sx={{ p: 3 }}>
-          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 2 }}>
-            <Box>
-              <Typography variant="h5" sx={{ fontWeight: 700, fontFamily: "'Outfit', sans-serif", color: theme.palette.mode === 'dark' ? '#fff' : 'text.primary' }}>
-                Server Overview
-              </Typography>
-              <Typography variant="body2" sx={{ color: 'text.secondary', mt: 0.5 }}>
-                Click any server to view detailed metrics, CPU/RAM telemetry, and backup history.
+      {/* Server Fleet Section */}
+      <Card sx={{ mb: 3 }}>
+        <CardContent sx={{ p: { xs: 2, sm: 2.5 } }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 2, gap: 1 }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+              <ServerIcon color="primary" fontSize="small" />
+              <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                Server Fleet
               </Typography>
             </Box>
-            <Button 
-              variant="outlined" 
-              onClick={fetchData} 
-              startIcon={<AutorenewIcon />}
-              sx={{ borderColor: 'primary.main', color: 'primary.main' }}
-            >
-              Refresh
-            </Button>
+            <Chip
+              label={`${onlineAgents} / ${agents.length} Online`}
+              color={onlineAgents > 0 ? 'success' : 'default'}
+              size="small"
+              variant="outlined"
+            />
           </Box>
-          
-          <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
-            <Table>
-              <TableHead>
-                <TableRow>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Hostname</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Status</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Liveness (24h)</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Uptime</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Last Backup</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Last Seen</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {loading ? (
-                  <TableRow>
-                    <TableCell colSpan={6} align="center" sx={{ py: 6 }}>
-                      <CircularProgress size={30} />
-                      <Typography variant="body2" sx={{ mt: 1, color: 'text.secondary' }}>
-                        Loading server agents...
-                      </Typography>
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  <>
-                    {agents.map(agent => {
-                      const agentHistory = history.filter(h => h.agent_hostname === agent.hostname);
-                      const lastBackup = agentHistory[0];
-                      return (
-                        <TableRow
-                          key={agent.id}
-                          hover
-                          onClick={() => navigate(`/agents/${agent.id}`)}
-                          sx={{ 
-                            cursor: 'pointer',
-                            '&:hover': {
-                              bgcolor: theme.palette.mode === 'dark' ? 'rgba(102, 252, 241, 0.04) !important' : 'rgba(0, 0, 0, 0.02) !important'
-                            }
-                          }}
-                        >
-                          <TableCell sx={{ py: 2 }} onClick={(e) => e.stopPropagation()}>
-                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                              <Typography 
-                                variant="body2" 
-                                sx={{ fontWeight: 600, color: 'primary.main', cursor: 'pointer', '&:hover': { decoration: 'underline' } }}
-                                onClick={() => navigate(`/agents/${agent.id}`)}
-                              >
-                                {agent.name || agent.hostname || 'Enrolled Server'}
-                              </Typography>
-                              <IconButton 
-                                size="small" 
-                                onClick={() => {
-                                  setRenameTargetId(agent.id);
-                                  setNewName(agent.name || '');
-                                  setRenameOpen(true);
-                                }}
-                                sx={{ color: 'text.secondary', '&:hover': { color: 'primary.main' } }}
-                              >
-                                <EditIcon sx={{ fontSize: 16 }} />
-                              </IconButton>
-                            </Box>
-                            <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block' }}>
-                              ({agent.id})
-                            </Typography>
-                          </TableCell>
-                          <TableCell>{getStatusChip(agent.status)}</TableCell>
-                          <TableCell onClick={(e) => e.stopPropagation()}>
-                            {renderMiniTimeline(agent.status_history || [], agent.status)}
-                          </TableCell>
-                          <TableCell>
-                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                              <ClockIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
-                              <Typography variant="body2">{formatUptime(agent.uptime)}</Typography>
-                            </Box>
-                          </TableCell>
-                          <TableCell>
-                            {lastBackup ? getStatusChip(lastBackup.status) : (
-                              <Typography variant="body2" sx={{ color: 'text.secondary' }}>No backups yet</Typography>
-                            )}
-                          </TableCell>
-                          <TableCell sx={{ color: 'text.secondary' }}>
-                            {agent.last_seen ? formatDistanceToNow(new Date(agent.last_seen + 'Z'), { addSuffix: true }) : 'Never'}
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })}
-                    {agents.length === 0 && (
-                      <TableRow>
-                        <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                          No agents connected yet.
-                        </TableCell>
-                      </TableRow>
-                    )}
-                  </>
-                )}
-              </TableBody>
-            </Table>
-          </TableContainer>
-        </CardContent>
-      </Card>
 
-      {/* Recent Global Backup Activity */}
-      <Card sx={{ mb: 4 }}>
-        <CardContent sx={{ p: 3 }}>
-          <Typography variant="h5" sx={{ fontWeight: 700, fontFamily: "'Outfit', sans-serif", mb: 3, color: theme.palette.mode === 'dark' ? '#fff' : 'text.primary' }}>
-            Recent Backup Activity
-          </Typography>
-          
-          <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
-            <Table>
-              <TableHead>
-                <TableRow>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Job Name</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Agent</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Status</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Progress</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Started</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {loading ? (
-                  <TableRow>
-                    <TableCell colSpan={5} align="center" sx={{ py: 6 }}>
-                      <CircularProgress size={30} />
-                      <Typography variant="body2" sx={{ mt: 1, color: 'text.secondary' }}>
-                        Loading backup activity...
+          {agents.length === 0 ? (
+            <Box sx={{ py: 4, textAlign: 'center', color: 'text.secondary' }}>
+              <Typography variant="body2">
+                No server agents connected yet. Go to Server Agents to enroll your first node.
+              </Typography>
+            </Box>
+          ) : isMobile ? (
+            <Stack spacing={1.5}>
+              {agents.map((agent) => (
+                <Paper
+                  key={agent.id}
+                  onClick={() => navigate(`/agents/${agent.id}`)}
+                  sx={{
+                    p: 1.75,
+                    borderRadius: 2.5,
+                    border: `1px solid ${theme.palette.divider}`,
+                    bgcolor: theme.palette.mode === 'dark' ? 'rgba(15,23,42,0.45)' : 'rgba(255,255,255,0.65)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 1, mb: 1 }}>
+                    <Box sx={{ minWidth: 0 }}>
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 700, color: 'primary.main' }} noWrap>
+                          {agent.name || agent.hostname || 'Unnamed Agent'}
+                        </Typography>
+                        <IconButton size="small" onClick={(e) => handleRenameClick(e, agent)} aria-label="Rename server">
+                          <EditIcon sx={{ fontSize: 14 }} />
+                        </IconButton>
+                      </Box>
+                      <Typography variant="caption" sx={{ fontFamily: "'JetBrains Mono', monospace", color: 'text.secondary' }}>
+                        {agent.id}
                       </Typography>
-                    </TableCell>
+                    </Box>
+                    <StatusChip status={agent.status} />
+                  </Box>
+
+                  <Grid container spacing={1} sx={{ mb: 1.25 }}>
+                    <Grid size={{ xs: 6 }}>
+                      <Typography variant="caption" color="text.secondary" display="block">IP / Platform</Typography>
+                      <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                        {agent.ip_address || '—'} · {agent.platform || '—'}
+                      </Typography>
+                    </Grid>
+                    <Grid size={{ xs: 6 }}>
+                      <Typography variant="caption" color="text.secondary" display="block">CPU / RAM</Typography>
+                      <Typography variant="caption" sx={{ fontWeight: 600, fontFamily: "'JetBrains Mono', monospace" }}>
+                        {agent.cpu_load || '—'} / {agent.ram_usage ? `${agent.ram_usage}%` : '—'}
+                      </Typography>
+                    </Grid>
+                  </Grid>
+
+                  <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.5 }}>
+                    24h Liveness
+                  </Typography>
+                  <LivenessBars statusHistory={agent.status_history} compact />
+
+                  <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mt: 1.25 }}>
+                    <Typography variant="caption" color="text.secondary">
+                      Uptime: {formatUptime(agent.uptime)}
+                    </Typography>
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      startIcon={<ViewIcon sx={{ fontSize: '15px !important' }} />}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        navigate(`/agents/${agent.id}`);
+                      }}
+                    >
+                      Inspect
+                    </Button>
+                  </Box>
+                </Paper>
+              ))}
+            </Stack>
+          ) : (
+            <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
+              <Table size="small">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Server Name &amp; ID</TableCell>
+                    <TableCell>IP Address</TableCell>
+                    <TableCell>Platform</TableCell>
+                    <TableCell>Liveness (24h)</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell>CPU / RAM</TableCell>
+                    <TableCell>Uptime</TableCell>
+                    <TableCell align="right">Actions</TableCell>
                   </TableRow>
-                ) : (
-                  <>
-                    {history.slice(0, 10).map(item => (
-                      <TableRow key={item.id}>
-                        <TableCell sx={{ py: 2, fontWeight: 600 }}>{item.job_name}</TableCell>
-                        <TableCell 
-                          sx={{ color: 'primary.main', cursor: 'pointer', fontWeight: 500 }}
-                          onClick={() => {
-                            const agent = agents.find(a => a.hostname === item.agent_hostname);
-                            if (agent) navigate(`/agents/${agent.id}`);
-                          }}
-                        >
-                          {item.agent_hostname}
-                        </TableCell>
-                        <TableCell>{getStatusChip(item.status)}</TableCell>
-                        <TableCell>
-                          {item.status === 'running' ? (
-                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, minWidth: 120 }}>
-                              <LinearProgress 
-                                variant="determinate" 
-                                value={item.progress} 
-                                sx={{ flexGrow: 1, height: 6, borderRadius: 3 }}
-                              />
-                              <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600 }}>
-                                {item.progress}%
-                              </Typography>
-                            </Box>
-                          ) : item.status === 'success' ? (
-                            <Typography variant="body2" sx={{ fontWeight: 600, color: 'success.main' }}>100%</Typography>
-                          ) : item.status === 'failed' ? (
-                            <Typography variant="body2" sx={{ color: 'text.secondary' }}>—</Typography>
-                          ) : (
-                            <Typography variant="body2">{item.progress}%</Typography>
+                </TableHead>
+                <TableBody>
+                  {agents.map((agent) => (
+                    <TableRow
+                      key={agent.id}
+                      hover
+                      onClick={() => navigate(`/agents/${agent.id}`)}
+                      sx={{ cursor: 'pointer' }}
+                    >
+                      <TableCell>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+                          <Typography variant="body2" sx={{ fontWeight: 700, color: 'primary.main' }}>
+                            {agent.name || agent.hostname || 'Unnamed Agent'}
+                          </Typography>
+                          <Tooltip title="Rename Server">
+                            <IconButton
+                              size="small"
+                              aria-label="Rename server"
+                              onClick={(e) => handleRenameClick(e, agent)}
+                              sx={{ color: 'text.secondary', '&:hover': { color: 'primary.main' } }}
+                            >
+                              <EditIcon sx={{ fontSize: 15 }} />
+                            </IconButton>
+                          </Tooltip>
+                        </Box>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                          {agent.id}
+                        </Typography>
+                      </TableCell>
+                      <TableCell sx={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '0.8rem' }}>
+                        {agent.ip_address || '—'}
+                      </TableCell>
+                      <TableCell sx={{ textTransform: 'capitalize' }}>
+                        {agent.platform || '—'}
+                      </TableCell>
+                      <TableCell>
+                        <LivenessBars statusHistory={agent.status_history} />
+                      </TableCell>
+                      <TableCell>
+                        <StatusChip status={agent.status} />
+                      </TableCell>
+                      <TableCell>
+                        <Box sx={{ minWidth: 110 }}>
+                          <Typography variant="caption" color="text.secondary" display="block">
+                            CPU: <strong>{agent.cpu_load || '—'}</strong> · RAM: <strong>{agent.ram_usage ? `${agent.ram_usage}%` : '—'}</strong>
+                          </Typography>
+                          {agent.ram_usage && (
+                            <LinearProgress
+                              variant="determinate"
+                              value={Math.min(parseFloat(agent.ram_usage) || 0, 100)}
+                              sx={{
+                                mt: 0.5,
+                                height: 4,
+                                borderRadius: 2,
+                                '& .MuiLinearProgress-bar': {
+                                  bgcolor: parseFloat(agent.ram_usage) > 85 ? 'error.main' : 'primary.main',
+                                },
+                              }}
+                            />
                           )}
-                        </TableCell>
-                        <TableCell sx={{ color: 'text.secondary' }}>
-                          {formatDistanceToNow(new Date(item.start_time + 'Z'), { addSuffix: true })}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                    {history.length === 0 && (
-                      <TableRow>
-                        <TableCell colSpan={5} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                          No backup history yet.
-                        </TableCell>
-                      </TableRow>
-                    )}
-                  </>
-                )}
-              </TableBody>
-            </Table>
-          </TableContainer>
+                        </Box>
+                      </TableCell>
+                      <TableCell>{formatUptime(agent.uptime)}</TableCell>
+                      <TableCell align="right">
+                        <Button
+                          variant="outlined"
+                          size="small"
+                          startIcon={<ViewIcon sx={{ fontSize: '16px !important' }} />}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(`/agents/${agent.id}`);
+                          }}
+                        >
+                          Details
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
         </CardContent>
       </Card>
 
-      {/* Rename Dialog Modal */}
-      <Dialog 
-        open={renameOpen} 
-        onClose={() => setRenameOpen(false)}
-        PaperProps={{
-          sx: {
-            border: `1px solid ${theme => theme.palette.mode === 'dark' ? 'rgba(69, 162, 158, 0.2)' : 'rgba(0, 0, 0, 0.08)'}`,
-            bgcolor: 'background.paper',
-            borderRadius: 3,
-            minWidth: 320
-          }
-        }}
-      >
-        <DialogTitle sx={{ fontWeight: 700, fontFamily: "'Outfit', sans-serif" }}>
-          Rename Server Agent
-        </DialogTitle>
+      {/* Recent Backup Activity */}
+      <Card>
+        <CardContent sx={{ p: { xs: 2, sm: 2.5 } }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
+            <ClockIcon color="primary" fontSize="small" />
+            <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+              Recent Backup Activity
+            </Typography>
+          </Box>
+
+          {history.length === 0 ? (
+            <Box sx={{ py: 4, textAlign: 'center', color: 'text.secondary' }}>
+              <Typography variant="body2">
+                No backup runs recorded yet. Schedule a job in Server Agents or Agent Details.
+              </Typography>
+            </Box>
+          ) : isMobile ? (
+            <Stack spacing={1.25}>
+              {history.slice(0, 15).map((item) => (
+                <Paper
+                  key={item.id}
+                  sx={{
+                    p: 1.5,
+                    borderRadius: 2.5,
+                    border: `1px solid ${theme.palette.divider}`,
+                    bgcolor: theme.palette.mode === 'dark' ? 'rgba(15,23,42,0.45)' : 'rgba(255,255,255,0.65)',
+                  }}
+                >
+                  <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1, mb: 0.75 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 700 }} noWrap>
+                      {item.job_name}
+                    </Typography>
+                    <StatusChip status={item.status} />
+                  </Box>
+                  <Typography variant="caption" color="text.secondary" display="block">
+                    {item.agent_hostname} · {formatDistanceToNow(new Date(item.start_time + 'Z'), { addSuffix: true })}
+                  </Typography>
+                  {item.status === 'running' && (
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mt: 1 }}>
+                      <LinearProgress variant="determinate" value={item.progress || 0} sx={{ flexGrow: 1, height: 5, borderRadius: 2 }} />
+                      <Typography variant="caption" sx={{ fontWeight: 700 }}>{item.progress}%</Typography>
+                    </Box>
+                  )}
+                  {item.logs && (
+                    <>
+                      <Divider sx={{ my: 0.75 }} />
+                      <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }} noWrap>
+                        {item.logs}
+                      </Typography>
+                    </>
+                  )}
+                </Paper>
+              ))}
+            </Stack>
+          ) : (
+            <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
+              <Table size="small">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Backup Job</TableCell>
+                    <TableCell>Server</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell>Progress</TableCell>
+                    <TableCell>Started</TableCell>
+                    <TableCell>Summary / Logs</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {history.slice(0, 15).map((item) => (
+                    <TableRow key={item.id} hover>
+                      <TableCell sx={{ fontWeight: 600 }}>{item.job_name}</TableCell>
+                      <TableCell>{item.agent_hostname}</TableCell>
+                      <TableCell>
+                        <StatusChip status={item.status} />
+                      </TableCell>
+                      <TableCell>
+                        {item.status === 'running' ? (
+                          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 110 }}>
+                            <LinearProgress variant="determinate" value={item.progress || 0} sx={{ flexGrow: 1, height: 5, borderRadius: 2 }} />
+                            <Typography variant="caption" sx={{ fontWeight: 700 }}>{item.progress}%</Typography>
+                          </Box>
+                        ) : item.status === 'success' ? (
+                          <Typography variant="body2" color="success.main" sx={{ fontWeight: 700 }}>100%</Typography>
+                        ) : (
+                          '—'
+                        )}
+                      </TableCell>
+                      <TableCell color="text.secondary">
+                        {formatDistanceToNow(new Date(item.start_time + 'Z'), { addSuffix: true })}
+                      </TableCell>
+                      <TableCell sx={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'text.secondary' }}>
+                        {item.logs || '—'}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Rename Modal */}
+      <Dialog open={renameOpen} onClose={() => setRenameOpen(false)} fullWidth maxWidth="xs">
+        <DialogTitle sx={{ fontWeight: 700 }}>Rename Server</DialogTitle>
         <DialogContent>
-          <Box component="form" onSubmit={handleRenameSubmit} sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, pt: 1 }}>
+          <Box component="form" onSubmit={handleRenameSubmit} sx={{ pt: 1 }}>
             <TextField
               label="Friendly Display Name"
-              value={newName}
-              onChange={e => setNewName(e.target.value)}
-              placeholder="e.g. Production Database Server"
+              size="small"
               fullWidth
               autoFocus
               required
+              placeholder="e.g. Primary Web Node"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
             />
           </Box>
         </DialogContent>
-        <DialogActions sx={{ p: 2.5 }}>
-          <Button onClick={() => setRenameOpen(false)} color="inherit">
-            Cancel
-          </Button>
-          <Button onClick={handleRenameSubmit} variant="contained" color="primary">
-            Save Name
-          </Button>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button onClick={() => setRenameOpen(false)} color="inherit">Cancel</Button>
+          <Button onClick={handleRenameSubmit} variant="contained" color="primary">Save</Button>
         </DialogActions>
       </Dialog>
     </Box>

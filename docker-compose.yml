@@ -1,77 +1,65 @@
-version: "3.9"
-
 services:
   backend:
     build:
       context: .
       dockerfile: master-app/backend/Dockerfile
     container_name: aegissight-backend
-    restart: unless-stopped
-    env_file: .env
+    restart: always
     environment:
       - PORT=4000
+      - NODE_ENV=production
+      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - DOMAIN=${DOMAIN:-localhost}
+      - LETSENCRYPT_EMAIL=${LETSENCRYPT_EMAIL:-}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
       - CERTBOT_CONTAINER=aegissight-certbot
       - NGINX_CONTAINER=aegissight-nginx
     volumes:
-      # Persist SQLite database
-      - backend_data:/app/data
-      # Docker socket — needed to trigger certbot & nginx reload from Settings page
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      # Nginx config folder for direct writes
+      - aegissight_data:/app/data
       - ./nginx/conf.d:/etc/nginx/conf.d
-    expose:
-      - "4000"
+      - ./certbot/www:/var/www/certbot
+      - ./certbot/conf:/etc/letsencrypt
     networks:
-      - aegissight
+      - aegis-network
 
   frontend:
-    build:
-      context: ./master-app/frontend
-      dockerfile: Dockerfile
+    build: ./master-app/frontend
     container_name: aegissight-frontend
-    restart: unless-stopped
-    expose:
-      - "80"
+    restart: always
     networks:
-      - aegissight
+      - aegis-network
 
   nginx:
-    image: nginx:alpine
+    image: nginx:stable-alpine
     container_name: aegissight-nginx
-    restart: unless-stopped
+    restart: always
     ports:
       - "80:80"
       - "443:443"
     volumes:
-      # Start with no-ssl config; Settings page swaps this to nginx.conf after cert
       - ./nginx/conf.d:/etc/nginx/conf.d
-      - ./nginx/nginx.conf:/etc/nginx/nginx-ssl.conf:ro
-      - ./nginx:/etc/nginx/templates:ro
-      # Let's Encrypt certs and ACME challenge webroot
-      - certbot_certs:/etc/letsencrypt:ro
-      - certbot_www:/var/www/certbot:ro
+      - ./certbot/www:/var/www/certbot
+      - ./certbot/conf:/etc/letsencrypt
     depends_on:
       - frontend
       - backend
     networks:
-      - aegissight
+      - aegis-network
 
   certbot:
     image: certbot/certbot:latest
     container_name: aegissight-certbot
     volumes:
-      - certbot_certs:/etc/letsencrypt
-      - certbot_www:/var/www/certbot
-    # This service is started on-demand by the Settings page; idle otherwise
-    entrypoint: /bin/sh -c "trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done"
+      - ./certbot/www:/var/www/certbot
+      - ./certbot/conf:/etc/letsencrypt
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done;'"
     networks:
-      - aegissight
+      - aegis-network
 
 volumes:
-  backend_data:
-  certbot_certs:
-  certbot_www:
+  aegissight_data:
 
 networks:
-  aegissight:
+  aegis-network:
     driver: bridge

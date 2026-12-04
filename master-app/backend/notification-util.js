@@ -1,5 +1,22 @@
 const nodemailer = require('nodemailer');
 const db = require('./database');
+const { decryptOrLegacy } = require('./crypto-util');
+
+const TELEGRAM_TOKEN_RE = /^\d+:[A-Za-z0-9_-]{20,}$/;
+const TELEGRAM_CHAT_ID_RE = /^(-?\d+|@[A-Za-z0-9_]{5,})$/;
+
+function isValidSmtpPort(portNum) {
+  return Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535;
+}
+
+function isSafeHeaderHost(val) {
+  return typeof val === 'string' && val.trim().length > 0 && val.trim().length <= 253 && !/[\r\n\0\s]/.test(val.trim());
+}
+
+function sanitizeTelegramError(err, token) {
+  const msg = String(err && err.message ? err.message : err || 'Telegram request failed');
+  return token ? msg.split(token).join('[REDACTED]') : msg;
+}
 
 // Memory map to track active metric alerts for each agent
 // format: { 'agent_id:cpu': true/false, 'agent_id:ram': true/false }
@@ -22,9 +39,12 @@ async function sendNotification(subject, text) {
       const host = getSetting('notification_smtp_host');
       const port = parseInt(getSetting('notification_smtp_port'), 10) || 587;
       const user = getSetting('notification_smtp_user');
-      const pass = getSetting('notification_smtp_pass');
+      const pass = decryptOrLegacy(getSetting('notification_smtp_pass'));
       const from = getSetting('notification_smtp_from');
       const to = getSetting('notification_smtp_to');
+      if (!isSafeHeaderHost(host) || !isValidSmtpPort(port)) {
+        throw new Error('Invalid SMTP host or port');
+      }
 
       if (host && user && pass && to) {
         const transporter = nodemailer.createTransport({
@@ -51,13 +71,17 @@ async function sendNotification(subject, text) {
 
   // 2. Telegram Notification
   if (telegramEnabled) {
+    let token = '';
     try {
-      const token = getSetting('notification_telegram_bot_token');
+      token = decryptOrLegacy(getSetting('notification_telegram_bot_token'));
       const chatId = getSetting('notification_telegram_chat_id');
 
       if (token && chatId) {
+        if (!TELEGRAM_TOKEN_RE.test(String(token).trim()) || !TELEGRAM_CHAT_ID_RE.test(String(chatId).trim())) {
+          throw new Error('Invalid Telegram bot token or chat ID format');
+        }
         const message = `*AegisSight Alert*\n\n*${subject}*\n${text}`;
-        const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        const response = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token.trim())}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -83,37 +107,50 @@ async function sendNotification(subject, text) {
 
 async function testSmtpSettings(config) {
   const { host, port, user, pass, from, to } = config;
+  const portNum = parseInt(port, 10) || 587;
+  if (!isSafeHeaderHost(host) || !isValidSmtpPort(portNum)) {
+    throw new Error('Invalid SMTP host or port');
+  }
+  const nodemailer = require('nodemailer');
   const transporter = nodemailer.createTransport({
-    host,
-    port: parseInt(port, 10) || 587,
-    secure: parseInt(port, 10) === 465,
-    auth: { user, pass }
+    host: String(host).trim(),
+    port: portNum,
+    secure: portNum === 465,
+    auth: user ? { user: String(user).trim(), pass: decryptOrLegacy(pass) } : undefined,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000
   });
-
-  await transporter.sendMail({
+  return transporter.sendMail({
     from: from || user,
-    to,
-    subject: '[AegisSight] SMTP Test Connection',
-    text: 'This is a test notification confirming that your AegisSight SMTP configuration is working correctly!'
+    to: to || user,
+    subject: '[AegisSight] SMTP Alert Test',
+    text: 'Connection test successful! AegisSight email alerts are configured correctly.'
   });
 }
 
 async function testTelegramSettings(config) {
-  const { token, chatId } = config;
-  const message = `*AegisSight Bot Test*\n\nConnection test successful! This Telegram bot is now configured to receive alerts from your AegisSight server.`;
-  const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text: message,
-      parse_mode: 'Markdown'
-    })
-  });
-  const resData = await response.json();
-  if (!response.ok || !resData.ok) {
-    throw new Error(resData.description || 'Failed to send message via Telegram Bot API');
+  const token = decryptOrLegacy(config.token);
+  const chatId = config.chatId;
+  if (!TELEGRAM_TOKEN_RE.test(String(token || '').trim()) || !TELEGRAM_CHAT_ID_RE.test(String(chatId || '').trim())) {
+    throw new Error('Invalid Telegram bot token or chat ID format');
   }
+  const message = `*AegisSight Bot Test*\n\nConnection test successful! This Telegram bot is now configured to receive alerts from your AegisSight server.`;
+  let response;
+  try {
+    response = await fetch(`https://api.telegram.org/bot${encodeURIComponent(String(token).trim())}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: String(chatId).trim(), text: message, parse_mode: 'Markdown' }),
+      signal: AbortSignal.timeout(10000)
+    });
+  } catch (err) {
+    throw new Error(sanitizeTelegramError(err, token));
+  }
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.description || `Telegram API responded with ${response.status}`);
+  }
+  return response.json();
 }
 
 function checkTelemetryAlerts(agentId, hostname, cpuLoad, ramUsage) {

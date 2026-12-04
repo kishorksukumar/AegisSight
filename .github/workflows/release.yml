@@ -11,7 +11,41 @@ env:
   IMAGE_NAME_FRONTEND: ${{ github.repository_owner }}/aegissight-frontend
 
 jobs:
+  test-and-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Backend dependencies, audit, and tests
+        working-directory: ./master-app/backend
+        run: |
+          npm ci
+          npm audit --audit-level=moderate
+          npm test
+
+      - name: Agent dependencies, audit, and tests
+        working-directory: ./agent-app
+        run: |
+          npm ci
+          npm audit --audit-level=moderate
+          npm test
+
+      - name: Frontend dependencies, audit, lint, and build
+        working-directory: ./master-app/frontend
+        run: |
+          npm ci
+          npm audit --audit-level=moderate
+          npm run lint
+          npm run build
+
   build-and-push-images:
+    needs: test-and-audit
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -30,7 +64,8 @@ jobs:
       - name: Build and push Backend image
         uses: docker/build-push-action@v5
         with:
-          context: ./master-app/backend
+          context: .
+          file: ./master-app/backend/Dockerfile
           push: true
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_BACKEND }}:latest

@@ -91,16 +91,24 @@ function scheduleJobs(timezone = 'UTC') {
 
   currentJobs.forEach(job => {
     if (!job.is_active) return;
-    
-    console.log(`Scheduling job '${job.name}' with cron: ${job.cron_schedule} in timezone ${timezone}`);
-    const task = cron.schedule(job.cron_schedule, () => {
-      console.log(`Executing Cron Job: ${job.name}`);
-      executeJob(job);
-    }, {
-      timezone: timezone
-    });
-    
-    cronTasks[job.id] = task;
+
+    if (!cron.validate(job.cron_schedule)) {
+      console.error(`Skipping job '${job.name}' (${job.id}): invalid cron expression '${job.cron_schedule}'`);
+      return;
+    }
+
+    try {
+      console.log(`Scheduling job '${job.name}' with cron: ${job.cron_schedule} in timezone ${timezone}`);
+      const task = cron.schedule(job.cron_schedule, () => {
+        console.log(`Executing Cron Job: ${job.name}`);
+        executeJob(job);
+      }, {
+        timezone: timezone
+      });
+      cronTasks[job.id] = task;
+    } catch (err) {
+      console.error(`Failed to schedule job '${job.name}':`, err.message);
+    }
   });
 }
 

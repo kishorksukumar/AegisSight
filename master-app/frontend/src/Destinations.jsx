@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useCallback } from 'react';
 import { apiFetch } from './api';
 import {
   Box, Card, CardContent, Typography, Button, TextField, MenuItem,
   Select, InputLabel, FormControl, Grid, Paper, Table, TableBody,
-  TableCell, TableContainer, TableHead, TableRow, Chip, Alert, CircularProgress, useTheme,
-  IconButton, Dialog, DialogTitle, DialogContent, DialogActions
+  TableCell, TableContainer, TableHead, TableRow, Chip, Alert, CircularProgress,
+  IconButton, Dialog, DialogTitle, DialogContent, DialogActions,
+  useTheme, useMediaQuery, Stack, Snackbar
 } from '@mui/material';
 import {
   Add as AddIcon,
@@ -19,31 +20,28 @@ import {
 const API_URL = '/api';
 
 export default function Destinations() {
+  const theme = useTheme();
+  const isMobile = useMediaQuery(theme.breakpoints.down('md'));
+
   const [destinations, setDestinations] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
-  const theme = useTheme();
-  
-  const defaultS3 = { bucket: '', region: 'us-east-1', accessKeyId: '', secretAccessKey: '' };
+
+  const defaultS3 = { endpoint: '', bucket: '', region: 'us-east-1', accessKeyId: '', secretAccessKey: '' };
   const defaultFtp = { host: '', user: '', password: '' };
-  const defaultSftp = { host: '', port: '22', user: '', password: '' };
-  
-  const [formData, setFormData] = useState({ id: `dest_${Date.now()}`, name: '', type: 's3' });
+  const defaultSftp = { host: '', port: '22', user: '', password: '', hostFingerprint: '' };
+
+  const [formData, setFormData] = useState(() => ({ id: `dest_${Date.now()}`, name: '', type: 's3' }));
   const [fields, setFields] = useState(defaultS3);
-  
-  const [verifyStatus, setVerifyStatus] = useState('idle'); // idle, verifying, success, error
+  const [verifyStatus, setVerifyStatus] = useState('idle');
   const [verifyError, setVerifyError] = useState('');
 
-  // Delete states
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteTargetId, setDeleteTargetId] = useState('');
   const [deleteError, setDeleteError] = useState('');
+  const [toast, setToast] = useState({ open: false, message: '', severity: 'success' });
 
-  useEffect(() => {
-    fetchDestinations();
-  }, []);
-
-  const fetchDestinations = async () => {
+  const fetchDestinations = useCallback(async () => {
     try {
       setLoading(true);
       const res = await apiFetch(`${API_URL}/destinations`);
@@ -51,27 +49,43 @@ export default function Destinations() {
         const data = await res.json();
         if (Array.isArray(data)) setDestinations(data);
       }
-    } catch(e) {
-      console.error(e);
+    } catch (e) {
+      console.error('Failed to fetch destinations:', e);
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) fetchDestinations();
+    });
+    return () => {
+      active = false;
+    };
+  }, [fetchDestinations]);
+
+  const resetForm = () => {
+    setFormData({ id: `dest_${Date.now()}`, name: '', type: 's3' });
+    setFields(defaultS3);
+    setVerifyStatus('idle');
+    setVerifyError('');
   };
 
   const handleDeleteSubmit = async () => {
     setDeleteError('');
     try {
-      const res = await apiFetch(`${API_URL}/destinations/${deleteTargetId}`, {
-        method: 'DELETE'
-      });
+      const res = await apiFetch(`${API_URL}/destinations/${deleteTargetId}`, { method: 'DELETE' });
       if (res.ok) {
         setDeleteOpen(false);
+        setToast({ open: true, message: 'Destination deleted.', severity: 'success' });
         fetchDestinations();
       } else {
         const data = await res.json();
         setDeleteError(data.error || 'Failed to delete storage destination.');
       }
-    } catch(err) {
+    } catch {
       setDeleteError('Network error while deleting destination.');
     }
   };
@@ -83,7 +97,7 @@ export default function Destinations() {
       const res = await apiFetch(`${API_URL}/destinations/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: formData.type, config: fields })
+        body: JSON.stringify({ type: formData.type, config: fields }),
       });
       const data = await res.json();
       if (data.success) {
@@ -101,154 +115,176 @@ export default function Destinations() {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (verifyStatus !== 'success') {
-      alert("Please successfully verify the connection before saving.");
+      setToast({ open: true, message: 'Verify the connection before saving.', severity: 'warning' });
       return;
     }
     try {
-      await apiFetch(`${API_URL}/destinations`, {
+      const res = await apiFetch(`${API_URL}/destinations`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...formData, config: fields })
+        body: JSON.stringify({ ...formData, config: fields }),
       });
-      setShowForm(false);
-      resetForm();
-      fetchDestinations();
-    } catch(err) {
-      alert("Failed to save destination!");
+      if (res.ok) {
+        setShowForm(false);
+        resetForm();
+        setToast({ open: true, message: 'Storage destination saved!', severity: 'success' });
+        fetchDestinations();
+      } else {
+        const d = await res.json();
+        setToast({ open: true, message: d.error || 'Failed to save destination', severity: 'error' });
+      }
+    } catch {
+      setToast({ open: true, message: 'Failed to save destination!', severity: 'error' });
     }
   };
 
-  const resetForm = () => {
-    setFormData({ id: `dest_${Date.now()}`, name: '', type: 's3' });
-    setFields(defaultS3);
-    setVerifyStatus('idle');
-  }
-
   const handleTypeChange = (e) => {
     const type = e.target.value;
-    setFormData({...formData, type});
+    setFormData({ ...formData, type });
     setVerifyStatus('idle');
+    setVerifyError('');
     if (type === 's3') setFields(defaultS3);
     if (type === 'ftp') setFields(defaultFtp);
-    if (type === 'sftp') setFields(defaultSftp);
-    if (type === 'scp') setFields(defaultSftp);
+    if (type === 'sftp' || type === 'scp') setFields(defaultSftp);
   };
 
   const handleFieldChange = (key, value) => {
-    setFields({...fields, [key]: value});
-    setVerifyStatus('idle'); // any change resets verify status
+    setFields({ ...fields, [key]: value });
+    setVerifyStatus('idle');
   };
 
   return (
     <Box>
-      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3 }}>
-        <Typography variant="h5" sx={{ fontWeight: 700, fontFamily: "'Outfit', sans-serif" }}>
-          Storage Destinations
-        </Typography>
+      <Box
+        sx={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: { xs: 'stretch', sm: 'center' },
+          flexDirection: { xs: 'column', sm: 'row' },
+          gap: 1.5,
+          mb: 2.5,
+        }}
+      >
+        <Box>
+          <Typography variant="h5" sx={{ fontWeight: 700 }}>
+            Storage Destinations
+          </Typography>
+          <Typography variant="body2" color="text.secondary">
+            Configure encrypted offsite targets (AWS S3, MinIO, SFTP, FTP)
+          </Typography>
+        </Box>
         <Button
           variant="contained"
-          color={showForm ? "secondary" : "primary"}
+          color={showForm ? 'secondary' : 'primary'}
           startIcon={showForm ? <CloseIcon /> : <AddIcon />}
-          onClick={() => { setShowForm(!showForm); resetForm(); }}
-          sx={{ fontWeight: 600 }}
+          onClick={() => {
+            setShowForm((prev) => !prev);
+            resetForm();
+          }}
         >
           {showForm ? 'Close Form' : 'Add Destination'}
         </Button>
       </Box>
 
-      {/* New Destination Form Card */}
       {showForm && (
-        <Card sx={{ mb: 4, borderColor: 'primary.main', borderStyle: 'solid', borderWidth: 1 }}>
-          <CardContent sx={{ p: 3 }}>
-            <Typography variant="h6" sx={{ color: 'primary.main', fontWeight: 700, mb: 3 }}>
+        <Card sx={{ mb: 3, borderColor: 'primary.main' }}>
+          <CardContent sx={{ p: { xs: 2, sm: 2.5 } }}>
+            <Typography variant="subtitle1" sx={{ color: 'primary.main', fontWeight: 700, mb: 2 }}>
               Create Storage Destination
             </Typography>
-            
+
             <Box component="form" onSubmit={handleSubmit}>
-              <Grid container spacing={3}>
-                <Grid item xs={12} sm={6}>
-                  <TextField 
-                    label="Destination Name" 
-                    fullWidth 
-                    required 
-                    value={formData.name} 
-                    onChange={e => setFormData({...formData, name: e.target.value})} 
-                    placeholder="e.g. Offsite Backups"
+              <Grid container spacing={2}>
+                <Grid size={{ xs: 12, sm: 6 }}>
+                  <TextField
+                    label="Destination Name"
+                    size="small"
+                    fullWidth
+                    required
+                    value={formData.name}
+                    onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                    placeholder="e.g. Offsite S3 Vault"
                   />
                 </Grid>
-                
-                <Grid item xs={12} sm={6}>
-                  <FormControl fullWidth>
+
+                <Grid size={{ xs: 12, sm: 6 }}>
+                  <FormControl fullWidth size="small">
                     <InputLabel id="type-label">Storage Type</InputLabel>
-                    <Select
-                      labelId="type-label"
-                      label="Storage Type"
-                      value={formData.type}
-                      onChange={handleTypeChange}
-                    >
+                    <Select labelId="type-label" label="Storage Type" value={formData.type} onChange={handleTypeChange}>
                       <MenuItem value="s3">S3 / MinIO Bucket</MenuItem>
-                      <MenuItem value="ftp">FTP</MenuItem>
-                      <MenuItem value="sftp">SFTP</MenuItem>
+                      <MenuItem value="sftp">SFTP (SSH)</MenuItem>
+                      <MenuItem value="ftp">FTP / FTPS</MenuItem>
                       <MenuItem value="scp">SCP</MenuItem>
                     </Select>
                   </FormControl>
                 </Grid>
 
-                <Grid item xs={12}>
-                  <Paper sx={{ p: 3, bgcolor: 'background.default', border: '1px solid rgba(255,255,255,0.05)' }}>
-                    <Typography variant="subtitle2" sx={{ fontWeight: 600, mb: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
-                      <StorageIcon fontSize="small" color="primary" /> Connection Configuration
+                <Grid size={{ xs: 12 }}>
+                  <Paper
+                    sx={{
+                      p: 2,
+                      borderRadius: 2.5,
+                      border: `1px solid ${theme.palette.divider}`,
+                      bgcolor: theme.palette.mode === 'dark' ? 'rgba(15,23,42,0.4)' : 'rgba(241,245,249,0.65)',
+                    }}
+                  >
+                    <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
+                      <StorageIcon fontSize="small" color="primary" /> Connection Details
                     </Typography>
-                    
-                    <Grid container spacing={3}>
+
+                    <Grid container spacing={2}>
                       {formData.type === 's3' && (
                         <>
-                          <Grid item xs={12}>
-                            <TextField 
-                              label="Endpoint URL (Optional)" 
-                              fullWidth 
-                              value={fields.endpoint || ''} 
-                              onChange={e => handleFieldChange('endpoint', e.target.value)} 
-                              placeholder="e.g. hel1.your-objectstorage.com (for Hetzner, MinIO, etc.)"
-                              helperText="Leave empty for standard AWS S3. For other providers, enter the endpoint host."
+                          <Grid size={{ xs: 12 }}>
+                            <TextField
+                              label="Endpoint URL (Optional for Custom S3 / MinIO)"
+                              size="small"
+                              fullWidth
+                              value={fields.endpoint || ''}
+                              onChange={(e) => handleFieldChange('endpoint', e.target.value)}
+                              placeholder="e.g. hel1.your-objectstorage.com"
+                              helperText="Leave blank for standard AWS S3."
                             />
                           </Grid>
-                          <Grid item xs={12} sm={6}>
-                            <TextField 
-                              label="Bucket Name" 
-                              fullWidth 
-                              required 
-                              value={fields.bucket || ''} 
-                              onChange={e => handleFieldChange('bucket', e.target.value)} 
+                          <Grid size={{ xs: 12, sm: 6 }}>
+                            <TextField
+                              label="Bucket Name"
+                              size="small"
+                              fullWidth
+                              required
+                              value={fields.bucket || ''}
+                              onChange={(e) => handleFieldChange('bucket', e.target.value)}
                             />
                           </Grid>
-                          <Grid item xs={12} sm={6}>
-                            <TextField 
-                              label="Region" 
-                              fullWidth 
-                              required 
-                              value={fields.region || ''} 
-                              onChange={e => handleFieldChange('region', e.target.value)} 
-                              placeholder="e.g. us-east-1"
+                          <Grid size={{ xs: 12, sm: 6 }}>
+                            <TextField
+                              label="Region"
+                              size="small"
+                              fullWidth
+                              required
+                              value={fields.region || ''}
+                              onChange={(e) => handleFieldChange('region', e.target.value)}
                             />
                           </Grid>
-                          <Grid item xs={12} sm={6}>
-                            <TextField 
-                              label="Access Key ID" 
-                              fullWidth 
-                              required 
-                              value={fields.accessKeyId || ''} 
-                              onChange={e => handleFieldChange('accessKeyId', e.target.value)} 
+                          <Grid size={{ xs: 12, sm: 6 }}>
+                            <TextField
+                              label="Access Key ID"
+                              size="small"
+                              fullWidth
+                              required
+                              value={fields.accessKeyId || ''}
+                              onChange={(e) => handleFieldChange('accessKeyId', e.target.value)}
                             />
                           </Grid>
-                          <Grid item xs={12} sm={6}>
-                            <TextField 
-                              label="Secret Access Key" 
+                          <Grid size={{ xs: 12, sm: 6 }}>
+                            <TextField
+                              label="Secret Access Key"
                               type="password"
-                              fullWidth 
-                              required 
-                              value={fields.secretAccessKey || ''} 
-                              onChange={e => handleFieldChange('secretAccessKey', e.target.value)} 
+                              size="small"
+                              fullWidth
+                              required
+                              value={fields.secretAccessKey || ''}
+                              onChange={(e) => handleFieldChange('secretAccessKey', e.target.value)}
                             />
                           </Grid>
                         </>
@@ -256,90 +292,89 @@ export default function Destinations() {
 
                       {['ftp', 'sftp', 'scp'].includes(formData.type) && (
                         <>
-                          <Grid item xs={12} sm={8}>
-                            <TextField 
-                              label="Host URL / IP" 
-                              fullWidth 
-                              required 
-                              value={fields.host || ''} 
-                              onChange={e => handleFieldChange('host', e.target.value)} 
-                              placeholder="e.g. ftp.yourserver.com"
+                          <Grid size={{ xs: 12, sm: formData.type === 'ftp' ? 12 : 8 }}>
+                            <TextField
+                              label="Host URL / IP"
+                              size="small"
+                              fullWidth
+                              required
+                              value={fields.host || ''}
+                              onChange={(e) => handleFieldChange('host', e.target.value)}
                             />
                           </Grid>
                           {(formData.type === 'sftp' || formData.type === 'scp') && (
-                            <Grid item xs={12} sm={4}>
-                              <TextField 
-                                label="Port" 
-                                fullWidth 
-                                required 
-                                value={fields.port || ''} 
-                                onChange={e => handleFieldChange('port', e.target.value)} 
+                            <Grid size={{ xs: 12, sm: 4 }}>
+                              <TextField
+                                label="Port"
+                                size="small"
+                                fullWidth
+                                required
+                                value={fields.port || ''}
+                                onChange={(e) => handleFieldChange('port', e.target.value)}
                               />
                             </Grid>
                           )}
-                          <Grid item xs={12} sm={6}>
-                            <TextField 
-                              label="Username" 
-                              fullWidth 
-                              required 
-                              value={fields.user || ''} 
-                              onChange={e => handleFieldChange('user', e.target.value)} 
+                          <Grid size={{ xs: 12, sm: 6 }}>
+                            <TextField
+                              label="Username"
+                              size="small"
+                              fullWidth
+                              required
+                              value={fields.user || ''}
+                              onChange={(e) => handleFieldChange('user', e.target.value)}
                             />
                           </Grid>
-                          <Grid item xs={12} sm={6}>
-                            <TextField 
-                              label="Password / Private Key" 
+                          <Grid size={{ xs: 12, sm: 6 }}>
+                            <TextField
+                              label="Password / Private Key"
                               type="password"
-                              fullWidth 
-                              required 
-                              value={fields.password || ''} 
-                              onChange={e => handleFieldChange('password', e.target.value)} 
+                              size="small"
+                              fullWidth
+                              required
+                              value={fields.password || ''}
+                              onChange={(e) => handleFieldChange('password', e.target.value)}
                             />
                           </Grid>
+                          {formData.type === 'sftp' && (
+                            <Grid size={{ xs: 12 }}>
+                              <TextField
+                                label="SSH Host SHA256 Fingerprint (Optional)"
+                                size="small"
+                                fullWidth
+                                value={fields.hostFingerprint || ''}
+                                onChange={(e) => handleFieldChange('hostFingerprint', e.target.value)}
+                                placeholder="e.g. SHA256:..."
+                                helperText="Recommended: Pin the SSH host public key fingerprint to prevent MITM attacks."
+                              />
+                            </Grid>
+                          )}
                         </>
                       )}
                     </Grid>
                   </Paper>
                 </Grid>
 
-                {/* Connection Verification */}
-                <Grid item xs={12} sx={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
-                  <Button 
-                    variant="contained" 
-                    color="secondary"
-                    onClick={handleVerify} 
-                    disabled={verifyStatus === 'verifying'}
-                  >
-                    {verifyStatus === 'verifying' ? <CircularProgress size={24} color="inherit" /> : 'Verify Connection'}
+                <Grid size={{ xs: 12 }} sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+                  <Button variant="contained" color="secondary" onClick={handleVerify} disabled={verifyStatus === 'verifying'}>
+                    {verifyStatus === 'verifying' ? <CircularProgress size={20} color="inherit" /> : 'Verify Connection'}
                   </Button>
-                  
                   {verifyStatus === 'success' && (
-                    <Alert severity="success" icon={<CheckIcon fontSize="inherit" />} sx={{ py: 0, borderRadius: '8px' }}>
-                      Connection verified successfully!
+                    <Alert severity="success" icon={<CheckIcon fontSize="inherit" />} sx={{ py: 0.25, borderRadius: 2 }}>
+                      Connection verified!
                     </Alert>
                   )}
                   {verifyStatus === 'error' && (
-                    <Alert severity="error" sx={{ py: 0, borderRadius: '8px' }}>
-                      Connection failed: {verifyError}
+                    <Alert severity="error" sx={{ py: 0.25, borderRadius: 2 }}>
+                      {verifyError}
                     </Alert>
                   )}
                 </Grid>
 
-                <Grid item xs={12} sx={{ display: 'flex', gap: 2, mt: 1 }}>
-                  <Button 
-                    type="submit" 
-                    variant="contained" 
-                    color="primary"
-                    disabled={verifyStatus !== 'success'}
-                    sx={{ fontWeight: 700 }}
-                  >
+                <Grid size={{ xs: 12 }} sx={{ display: 'flex', gap: 1.5 }}>
+                  <Button type="submit" variant="contained" color="primary" disabled={verifyStatus !== 'success'}>
                     Save Destination
                   </Button>
-                  <Button 
-                    variant="outlined" 
-                    onClick={() => setShowForm(false)}
-                    sx={{ borderColor: theme.palette.mode === 'dark' ? 'rgba(69, 162, 158, 0.3)' : 'rgba(0,0,0,0.15)', color: 'text.primary' }}
-                  >
+                  <Button variant="outlined" color="inherit" onClick={() => setShowForm(false)}>
                     Cancel
                   </Button>
                 </Grid>
@@ -349,110 +384,132 @@ export default function Destinations() {
         </Card>
       )}
 
-      {/* Destinations List Card */}
       <Card>
-        <CardContent sx={{ p: 3 }}>
-          <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
-            <Table>
-              <TableHead>
-                <TableRow>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>ID</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Name</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Type</TableCell>
-                  <TableCell sx={{ fontWeight: 600, color: 'text.secondary' }}>Actions</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {loading ? (
+        <CardContent sx={{ p: { xs: 2, sm: 2.5 } }}>
+          {loading ? (
+            <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', py: 4, gap: 1.5 }}>
+              <CircularProgress size={28} />
+              <Typography variant="body2" color="text.secondary">
+                Loading storage destinations...
+              </Typography>
+            </Box>
+          ) : destinations.length === 0 ? (
+            <Box sx={{ py: 4, textAlign: 'center', color: 'text.secondary' }}>
+              <Typography variant="body2">No storage destinations configured yet.</Typography>
+            </Box>
+          ) : isMobile ? (
+            <Stack spacing={1.25}>
+              {destinations.map((d) => (
+                <Paper
+                  key={d.id}
+                  sx={{
+                    p: 1.75,
+                    borderRadius: 2.5,
+                    border: `1px solid ${theme.palette.divider}`,
+                    bgcolor: theme.palette.mode === 'dark' ? 'rgba(15,23,42,0.45)' : 'rgba(255,255,255,0.65)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 1.5,
+                  }}
+                >
+                  <Box sx={{ minWidth: 0 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 700 }} noWrap>
+                      {d.name}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "'JetBrains Mono', monospace", display: 'block', mb: 0.75 }} noWrap>
+                      {d.id}
+                    </Typography>
+                    <Chip
+                      icon={d.type === 's3' ? <CloudIcon /> : <PowerIcon />}
+                      label={d.type.toUpperCase()}
+                      color="primary"
+                      variant="outlined"
+                      size="small"
+                    />
+                  </Box>
+                  <IconButton
+                    color="error"
+                    size="small"
+                    aria-label="Delete destination"
+                    onClick={() => {
+                      setDeleteTargetId(d.id);
+                      setDeleteError('');
+                      setDeleteOpen(true);
+                    }}
+                  >
+                    <DeleteIcon fontSize="small" />
+                  </IconButton>
+                </Paper>
+              ))}
+            </Stack>
+          ) : (
+            <TableContainer component={Paper} elevation={0} sx={{ bgcolor: 'transparent' }}>
+              <Table size="small">
+                <TableHead>
                   <TableRow>
-                    <TableCell colSpan={4} align="center" sx={{ py: 6 }}>
-                      <CircularProgress size={30} />
-                      <Typography variant="body2" sx={{ mt: 1, color: 'text.secondary' }}>
-                        Loading storage destinations...
-                      </Typography>
-                    </TableCell>
+                    <TableCell>ID</TableCell>
+                    <TableCell>Name</TableCell>
+                    <TableCell>Type</TableCell>
+                    <TableCell align="right">Actions</TableCell>
                   </TableRow>
-                ) : (
-                  <>
-                    {destinations.map(d => (
-                      <TableRow key={d.id}>
-                        <TableCell sx={{ color: 'text.secondary' }}>{d.id}</TableCell>
-                        <TableCell sx={{ fontWeight: 600 }}>{d.name}</TableCell>
-                        <TableCell>
-                          <Chip 
-                            icon={d.type === 's3' ? <CloudIcon /> : <PowerIcon />}
-                            label={d.type.toUpperCase()} 
-                            color="primary"
-                            variant="outlined"
-                            size="small"
-                            sx={{ fontWeight: 600, borderRadius: '6px' }}
-                          />
-                        </TableCell>
-                        <TableCell>
-                          <IconButton 
-                            color="error" 
-                            size="small" 
-                            onClick={() => {
-                              setDeleteTargetId(d.id);
-                              setDeleteError('');
-                              setDeleteOpen(true);
-                            }}
-                          >
-                            <DeleteIcon fontSize="small" />
-                          </IconButton>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                    {destinations.length === 0 && (
-                      <TableRow>
-                        <TableCell colSpan={4} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                          No destinations configured.
-                        </TableCell>
-                      </TableRow>
-                    )}
-                  </>
-                )}
-              </TableBody>
-            </Table>
-          </TableContainer>
+                </TableHead>
+                <TableBody>
+                  {destinations.map((d) => (
+                    <TableRow key={d.id} hover>
+                      <TableCell sx={{ fontFamily: "'JetBrains Mono', monospace", color: 'text.secondary' }}>{d.id}</TableCell>
+                      <TableCell sx={{ fontWeight: 600 }}>{d.name}</TableCell>
+                      <TableCell>
+                        <Chip
+                          icon={d.type === 's3' ? <CloudIcon /> : <PowerIcon />}
+                          label={d.type.toUpperCase()}
+                          color="primary"
+                          variant="outlined"
+                          size="small"
+                        />
+                      </TableCell>
+                      <TableCell align="right">
+                        <IconButton
+                          color="error"
+                          size="small"
+                          aria-label="Delete destination"
+                          onClick={() => {
+                            setDeleteTargetId(d.id);
+                            setDeleteError('');
+                            setDeleteOpen(true);
+                          }}
+                        >
+                          <DeleteIcon fontSize="small" />
+                        </IconButton>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
         </CardContent>
       </Card>
-      {/* Delete Dialog Modal */}
-      <Dialog 
-        open={deleteOpen} 
-        onClose={() => setDeleteOpen(false)}
-        PaperProps={{
-          sx: {
-            border: `1px solid ${theme => theme.palette.mode === 'dark' ? 'rgba(244, 63, 94, 0.2)' : 'rgba(0, 0, 0, 0.08)'}`,
-            bgcolor: 'background.paper',
-            borderRadius: 3,
-            minWidth: 320
-          }
-        }}
-      >
-        <DialogTitle sx={{ fontWeight: 700, fontFamily: "'Outfit', sans-serif" }}>
-          Delete Storage Destination
-        </DialogTitle>
+
+      <Dialog open={deleteOpen} onClose={() => setDeleteOpen(false)} fullWidth maxWidth="xs">
+        <DialogTitle sx={{ fontWeight: 700 }}>Delete Storage Destination</DialogTitle>
         <DialogContent>
-          <Typography variant="body2" sx={{ color: 'text.secondary', mt: 1 }}>
-            Are you sure you want to permanently delete this storage destination (<strong>{deleteTargetId}</strong>)?
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+            Are you sure you want to permanently delete destination <strong>{deleteTargetId}</strong>?
           </Typography>
-          
-          {deleteError && (
-            <Alert severity="error" sx={{ mt: 2, borderRadius: '8px' }}>
-              {deleteError}
-            </Alert>
-          )}
+          {deleteError && <Alert severity="error" sx={{ mt: 2 }}>{deleteError}</Alert>}
         </DialogContent>
-        <DialogActions sx={{ p: 2.5 }}>
-          <Button onClick={() => setDeleteOpen(false)} color="inherit">
-            Cancel
-          </Button>
-          <Button onClick={handleDeleteSubmit} variant="contained" color="error">
-            Delete Permanently
-          </Button>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button onClick={() => setDeleteOpen(false)} color="inherit">Cancel</Button>
+          <Button onClick={handleDeleteSubmit} variant="contained" color="error">Delete</Button>
         </DialogActions>
       </Dialog>
+
+      <Snackbar open={toast.open} autoHideDuration={5000} onClose={() => setToast({ ...toast, open: false })}>
+        <Alert onClose={() => setToast({ ...toast, open: false })} severity={toast.severity} sx={{ width: '100%' }}>
+          {toast.message}
+        </Alert>
+      </Snackbar>
     </Box>
   );
 }
