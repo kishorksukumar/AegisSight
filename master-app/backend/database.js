@@ -102,14 +102,21 @@ try {
   db.prepare("ALTER TABLE backup_jobs ADD COLUMN retention_days INTEGER DEFAULT 0").run();
 } catch (e) {}
 
-const APP_VERSION = require('./package.json').version || '0.7.3';
+const APP_VERSION = require('./package.json').version || '0.8.0';
 
 // Seed default settings
 const settingsDefaults = {
   domain: process.env.DOMAIN || 'localhost',
   ssl_enabled: 'false',
   app_version: APP_VERSION,
-  letsencrypt_email: process.env.LETSENCRYPT_EMAIL || ''
+  letsencrypt_email: process.env.LETSENCRYPT_EMAIL || '',
+  notify_on_downtime: 'true',
+  notify_on_backup_failed: 'true',
+  notify_on_backup_success: 'true',
+  notify_on_backup_started: 'false',
+  notify_on_destination_error: 'true',
+  notify_on_telemetry: 'true',
+  destination_check_interval_minutes: '10',
 };
 const insertSetting = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
 for (const [key, value] of Object.entries(settingsDefaults)) {
@@ -146,6 +153,24 @@ db.exec(`
   );
 `);
 
+try { db.exec(`ALTER TABLE destinations ADD COLUMN health_status TEXT DEFAULT 'unknown';`); } catch(e) {}
+try { db.exec(`ALTER TABLE destinations ADD COLUMN health_error TEXT DEFAULT '';`); } catch(e) {}
+try { db.exec(`ALTER TABLE destinations ADD COLUMN last_health_check DATETIME;`); } catch(e) {}
+
+// Create notification delivery log table
+db.exec(`
+  CREATE TABLE IF NOT EXISTS notification_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT,
+    channel TEXT,
+    status TEXT,
+    subject TEXT,
+    message TEXT,
+    error TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+`);
+
 // Create indexes for query speed optimization
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_backup_jobs_agent_id ON backup_jobs(agent_id);
@@ -153,6 +178,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_backup_history_start_time ON backup_history(start_time);
   CREATE INDEX IF NOT EXISTS idx_agent_downtime_events_agent_id ON agent_downtime_events(agent_id);
   CREATE INDEX IF NOT EXISTS idx_agents_status_last_seen ON agents(status, last_seen);
+  CREATE INDEX IF NOT EXISTS idx_notification_logs_created_at ON notification_logs(created_at DESC);
 `);
 
 // Password hashing consolidated in auth-util.js

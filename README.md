@@ -1,8 +1,14 @@
-# AegisSight v0.7.3
+# AegisSight v0.8.0
 
 > Secure, self-hosted offsite backup management platform with real-time agent monitoring.
 
 ---
+
+## What's New in v0.8
+
+- 🔔 **Dedicated Notifications Panel & Event Controls** — New `/notifications` console for SMTP Email & Telegram Bot alerts with individual toggles for downtime/recovery, backup failures, backup successes, backup starts, destination connectivity, and CPU/RAM thresholds, plus an alert delivery audit log.
+- 🩺 **Proactive Destination Health Monitoring** — Periodic background connectivity checks across S3/MinIO, FTP, SFTP, and SCP destinations with live health status badges in the UI and state-transition alerts (once on failure, once on recovery).
+- 🛠️ **Downtime Recovery & Telegram HTML Safety** — Automatic back-online alerts showing outage duration alongside HTML-escaped Telegram payloads safe for underscores, file paths, and error logs.
 
 ## What's New in v0.7
 

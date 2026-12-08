@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { Link } from 'react-router-dom';
 import { apiFetch } from './api';
 import {
   Box, Card, CardContent, Typography, Button, TextField, Paper,
   Table, TableBody, TableCell, TableContainer, TableHead, TableRow,
-  Grid, Alert, CircularProgress, Divider, Chip, Switch, FormControlLabel,
-  FormGroup, useTheme, useMediaQuery, Stack, Dialog, DialogTitle,
+  Grid, Alert, CircularProgress, Chip,
+  useTheme, useMediaQuery, Stack, Dialog, DialogTitle,
   DialogContent, DialogActions
 } from '@mui/material';
 import {
@@ -17,9 +18,7 @@ import {
   Refresh as RefreshIcon,
   Backup as BackupIcon,
   SystemUpdate as UpdateIcon,
-  Notifications as NotificationsIcon,
-  Email as EmailIcon,
-  Telegram as TelegramIcon
+  Notifications as NotificationsIcon
 } from '@mui/icons-material';
 
 const API_URL = '/api';
@@ -65,26 +64,6 @@ export default function Settings() {
   const [domainSaving, setDomainSaving] = useState(false);
   const [domainMsg, setDomainMsg] = useState(null);
 
-  const [smtpHost, setSmtpHost] = useState('');
-  const [smtpPort, setSmtpPort] = useState('587');
-  const [smtpUser, setSmtpUser] = useState('');
-  const [smtpPass, setSmtpPass] = useState('');
-  const [smtpFrom, setSmtpFrom] = useState('');
-  const [smtpTo, setSmtpTo] = useState('');
-  const [smtpEnabled, setSmtpEnabled] = useState(false);
-
-  const [telegramToken, setTelegramToken] = useState('');
-  const [telegramChatId, setTelegramChatId] = useState('');
-  const [telegramEnabled, setTelegramEnabled] = useState(false);
-
-  const [cpuThreshold, setCpuThreshold] = useState('2.0');
-  const [ramThreshold, setRamThreshold] = useState('80');
-
-  const [notifSaving, setNotifSaving] = useState(false);
-  const [notifMsg, setNotifMsg] = useState(null);
-  const [testingSmtp, setTestingSmtp] = useState(false);
-  const [testingTelegram, setTestingTelegram] = useState(false);
-
   const [sslConfirmOpen, setSslConfirmOpen] = useState(false);
   const [sslLoading, setSslLoading] = useState(false);
   const [sslLogs, setSslLogs] = useState('');
@@ -116,18 +95,6 @@ export default function Settings() {
         setSettings(data);
         setDomain(data.domain || '');
         setEmail(data.letsencrypt_email || '');
-        setSmtpHost(data.notification_smtp_host || '');
-        setSmtpPort(data.notification_smtp_port || '587');
-        setSmtpUser(data.notification_smtp_user || '');
-        setSmtpPass(data.notification_smtp_pass || '');
-        setSmtpFrom(data.notification_smtp_from || '');
-        setSmtpTo(data.notification_smtp_to || '');
-        setSmtpEnabled(data.notification_enabled_smtp === 'true');
-        setTelegramToken(data.notification_telegram_bot_token || '');
-        setTelegramChatId(data.notification_telegram_chat_id || '');
-        setTelegramEnabled(data.notification_enabled_telegram === 'true');
-        setCpuThreshold(data.notification_cpu_threshold || '2.0');
-        setRamThreshold(data.notification_ram_threshold || '80');
       }
     } catch (e) {
       console.error('Failed to load settings:', e);
@@ -182,87 +149,6 @@ export default function Settings() {
   useEffect(() => {
     if (rollbackLogsRef.current) rollbackLogsRef.current.scrollTop = rollbackLogsRef.current.scrollHeight;
   }, [rollbackLogs]);
-
-  const saveNotifications = async (e) => {
-    e.preventDefault();
-    setNotifSaving(true);
-    setNotifMsg(null);
-    try {
-      const res = await apiFetch(`${API_URL}/settings/notifications`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          notification_smtp_host: smtpHost,
-          notification_smtp_port: smtpPort,
-          notification_smtp_user: smtpUser,
-          notification_smtp_pass: smtpPass,
-          notification_smtp_from: smtpFrom,
-          notification_smtp_to: smtpTo,
-          notification_enabled_smtp: String(smtpEnabled),
-          notification_telegram_bot_token: telegramToken,
-          notification_telegram_chat_id: telegramChatId,
-          notification_enabled_telegram: String(telegramEnabled),
-          notification_cpu_threshold: cpuThreshold,
-          notification_ram_threshold: ramThreshold,
-        }),
-      });
-      if (res.ok) {
-        setNotifMsg({ ok: true, text: 'Notification settings saved.' });
-        fetchSettings();
-      } else {
-        const d = await res.json();
-        setNotifMsg({ ok: false, text: d.error || 'Failed to save notification settings.' });
-      }
-    } catch {
-      setNotifMsg({ ok: false, text: 'Request failed.' });
-    } finally {
-      setNotifSaving(false);
-    }
-  };
-
-  const testSmtp = async () => {
-    setTestingSmtp(true);
-    setNotifMsg(null);
-    try {
-      const res = await apiFetch(`${API_URL}/settings/notifications/test-smtp`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ host: smtpHost, port: smtpPort, user: smtpUser, pass: smtpPass, from: smtpFrom, to: smtpTo }),
-      });
-      if (res.ok) {
-        setNotifMsg({ ok: true, text: 'Test SMTP email sent successfully!' });
-      } else {
-        const d = await res.json();
-        setNotifMsg({ ok: false, text: `SMTP Test failed: ${d.error}` });
-      }
-    } catch {
-      setNotifMsg({ ok: false, text: 'SMTP test request failed.' });
-    } finally {
-      setTestingSmtp(false);
-    }
-  };
-
-  const testTelegram = async () => {
-    setTestingTelegram(true);
-    setNotifMsg(null);
-    try {
-      const res = await apiFetch(`${API_URL}/settings/notifications/test-telegram`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: telegramToken, chatId: telegramChatId }),
-      });
-      if (res.ok) {
-        setNotifMsg({ ok: true, text: 'Test Telegram message sent successfully!' });
-      } else {
-        const d = await res.json();
-        setNotifMsg({ ok: false, text: `Telegram Test failed: ${d.error}` });
-      }
-    } catch {
-      setNotifMsg({ ok: false, text: 'Telegram test request failed.' });
-    } finally {
-      setTestingTelegram(false);
-    }
-  };
 
   const saveDomain = async (e) => {
     e.preventDefault();
@@ -417,7 +303,7 @@ export default function Settings() {
               App Version
             </Typography>
             <Typography variant="subtitle1" sx={{ fontWeight: 700, color: 'primary.main', mt: 0.5 }}>
-              v{settings.app_version || '0.7.3'}
+              v{settings.app_version || '0.8.0'}
             </Typography>
           </Grid>
           <Grid size={{ xs: 6, sm: 4 }}>
@@ -507,90 +393,35 @@ export default function Settings() {
         )}
       </SettingSection>
 
-      {/* Notification System */}
-      <SettingSection icon={<NotificationsIcon color="primary" fontSize="small" />} title="Notification Channels">
-        <Box component="form" onSubmit={saveNotifications}>
-          <Grid container spacing={3}>
-            <Grid size={{ xs: 12, md: 6 }}>
-              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1.5, display: 'flex', alignItems: 'center', gap: 1 }}>
-                <EmailIcon fontSize="small" color="primary" /> SMTP Email Alerts
-              </Typography>
-              <FormGroup sx={{ mb: 1.5 }}>
-                <FormControlLabel
-                  control={<Switch checked={smtpEnabled} onChange={(e) => setSmtpEnabled(e.target.checked)} />}
-                  label="Enable Email Alerts"
-                />
-              </FormGroup>
-              <Grid container spacing={1.5}>
-                <Grid size={{ xs: 8 }}>
-                  <TextField label="SMTP Host" size="small" fullWidth value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} disabled={!smtpEnabled} />
-                </Grid>
-                <Grid size={{ xs: 4 }}>
-                  <TextField label="Port" size="small" fullWidth value={smtpPort} onChange={(e) => setSmtpPort(e.target.value)} disabled={!smtpEnabled} />
-                </Grid>
-                <Grid size={{ xs: 12 }}>
-                  <TextField label="SMTP Username" size="small" fullWidth value={smtpUser} onChange={(e) => setSmtpUser(e.target.value)} disabled={!smtpEnabled} />
-                </Grid>
-                <Grid size={{ xs: 12 }}>
-                  <TextField label="SMTP Password" type="password" size="small" fullWidth value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} disabled={!smtpEnabled} />
-                </Grid>
-                <Grid size={{ xs: 12, sm: 6 }}>
-                  <TextField label="From Email" size="small" fullWidth value={smtpFrom} onChange={(e) => setSmtpFrom(e.target.value)} disabled={!smtpEnabled} />
-                </Grid>
-                <Grid size={{ xs: 12, sm: 6 }}>
-                  <TextField label="Recipient Email" size="small" fullWidth value={smtpTo} onChange={(e) => setSmtpTo(e.target.value)} disabled={!smtpEnabled} />
-                </Grid>
-              </Grid>
-              <Button variant="outlined" size="small" onClick={testSmtp} disabled={!smtpEnabled || testingSmtp} sx={{ mt: 1.5 }}>
-                {testingSmtp ? 'Sending...' : 'Test SMTP'}
-              </Button>
-            </Grid>
-
-            <Grid size={{ xs: 12, md: 6 }}>
-              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1.5, display: 'flex', alignItems: 'center', gap: 1 }}>
-                <TelegramIcon fontSize="small" color="primary" /> Telegram Alerts
-              </Typography>
-              <FormGroup sx={{ mb: 1.5 }}>
-                <FormControlLabel
-                  control={<Switch checked={telegramEnabled} onChange={(e) => setTelegramEnabled(e.target.checked)} />}
-                  label="Enable Telegram Alerts"
-                />
-              </FormGroup>
-              <Grid container spacing={1.5}>
-                <Grid size={{ xs: 12 }}>
-                  <TextField label="Bot Token" type="password" size="small" fullWidth value={telegramToken} onChange={(e) => setTelegramToken(e.target.value)} disabled={!telegramEnabled} />
-                </Grid>
-                <Grid size={{ xs: 12 }}>
-                  <TextField label="Chat ID" size="small" fullWidth value={telegramChatId} onChange={(e) => setTelegramChatId(e.target.value)} disabled={!telegramEnabled} helperText="Group or direct chat ID" />
-                </Grid>
-              </Grid>
-              <Button variant="outlined" size="small" onClick={testTelegram} disabled={!telegramEnabled || testingTelegram} sx={{ mt: 1.5 }}>
-                {testingTelegram ? 'Sending...' : 'Test Telegram Bot'}
-              </Button>
-            </Grid>
-
-            <Grid size={{ xs: 12 }}>
-              <Divider sx={{ mb: 2 }} />
-              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1.5 }}>
-                Telemetry Alert Thresholds
-              </Typography>
-              <Grid container spacing={2}>
-                <Grid size={{ xs: 12, sm: 6 }}>
-                  <TextField label="CPU Load Average (1m)" type="number" size="small" fullWidth inputProps={{ step: 0.1, min: 0.1 }} value={cpuThreshold} onChange={(e) => setCpuThreshold(e.target.value)} />
-                </Grid>
-                <Grid size={{ xs: 12, sm: 6 }}>
-                  <TextField label="RAM Usage Threshold (%)" type="number" size="small" fullWidth inputProps={{ min: 10, max: 100 }} value={ramThreshold} onChange={(e) => setRamThreshold(e.target.value)} />
-                </Grid>
-              </Grid>
-            </Grid>
-          </Grid>
-
-          {notifMsg && <Alert severity={notifMsg.ok ? 'success' : 'error'} sx={{ mt: 2 }}>{notifMsg.text}</Alert>}
-          <Box sx={{ mt: 2.5 }}>
-            <Button type="submit" variant="contained" color="primary" disabled={notifSaving}>
-              {notifSaving ? 'Saving...' : 'Save Notification Settings'}
-            </Button>
+      {/* Notification System Shortcut */}
+      <SettingSection icon={<NotificationsIcon color="primary" fontSize="small" />} title="Notification Channels &amp; Alert Rules">
+        <Box
+          sx={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: { xs: 'flex-start', sm: 'center' },
+            flexDirection: { xs: 'column', sm: 'row' },
+            gap: 2,
+          }}
+        >
+          <Box>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+              SMTP Email, Telegram alerts, per-event triggers, destination health checks, and delivery history have moved to the dedicated Notifications panel.
+            </Typography>
+            <Stack direction="row" spacing={1} flexWrap="wrap">
+              <StatusBadge
+                ok={settings.notification_enabled_smtp === 'true'}
+                label={settings.notification_enabled_smtp === 'true' ? 'SMTP Enabled' : 'SMTP Disabled'}
+              />
+              <StatusBadge
+                ok={settings.notification_enabled_telegram === 'true'}
+                label={settings.notification_enabled_telegram === 'true' ? 'Telegram Enabled' : 'Telegram Disabled'}
+              />
+            </Stack>
           </Box>
+          <Button component={Link} to="/notifications" variant="contained" color="primary" startIcon={<NotificationsIcon />}>
+            Open Notifications Panel
+          </Button>
         </Box>
       </SettingSection>
 
@@ -601,7 +432,7 @@ export default function Settings() {
             <Paper sx={{ p: 1.75, textAlign: 'center', border: `1px solid ${theme.palette.divider}`, borderRadius: 2 }}>
               <Typography variant="caption" color="text.secondary" display="block">Local Version</Typography>
               <Typography variant="h6" sx={{ fontWeight: 700, color: 'primary.main' }}>
-                v{updateStatus?.currentVersion || settings.app_version || '0.7.3'}
+                v{updateStatus?.currentVersion || settings.app_version || '0.8.0'}
               </Typography>
               {updateStatus?.currentCommit && (
                 <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "'JetBrains Mono', monospace" }}>

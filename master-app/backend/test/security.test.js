@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const net = require('node:net');
 const { spawn } = require('node:child_process');
 const Database = require('better-sqlite3');
 const { io } = require('socket.io-client');
@@ -66,6 +67,99 @@ test('crypto-util AES-256-GCM encryption, decryption, legacy compat, and tamper 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function createMockFtpServer() {
+  const server = net.createServer((socket) => {
+    socket.on('error', () => {});
+    socket.write('220 MockFTP Ready\r\n');
+    let buffer = '';
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      while (buffer.includes('\n')) {
+        const idx = buffer.indexOf('\n');
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        const cmd = line.split(/\s+/)[0].toUpperCase();
+        if (cmd === 'USER') socket.write('331 Password required\r\n');
+        else if (cmd === 'PASS') socket.write('230 Logged in\r\n');
+        else if (cmd === 'SYST') socket.write('215 UNIX Type: L8\r\n');
+        else if (cmd === 'FEAT') socket.write('211-Features\r\n UTF8\r\n211 End\r\n');
+        else if (cmd === 'QUIT') { socket.write('221 Bye\r\n'); socket.end(); }
+        else socket.write('200 OK\r\n');
+      }
+    });
+  });
+  return server;
+}
+
+function createMockSmtpServer(capturedEmails) {
+  const server = net.createServer((socket) => {
+    socket.on('error', () => {});
+    socket.write('220 mock-smtp ESMTP\r\n');
+    let buffer = '';
+    let inData = false;
+    let expectingAuthLine = false;
+    let bodyBuffer = '';
+
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      if (inData) {
+        const endIdx = buffer.indexOf('\r\n.\r\n');
+        if (endIdx === -1) return;
+        bodyBuffer += buffer.slice(0, endIdx);
+        buffer = buffer.slice(endIdx + 5);
+        capturedEmails.push(bodyBuffer);
+        bodyBuffer = '';
+        inData = false;
+        socket.write('250 Message queued\r\n');
+      }
+      while (!inData && buffer.includes('\n')) {
+        const idx = buffer.indexOf('\n');
+        const line = buffer.slice(0, idx).replace(/\r$/, '');
+        buffer = buffer.slice(idx + 1);
+        if (expectingAuthLine) {
+          expectingAuthLine = false;
+          socket.write('235 Auth OK\r\n');
+          continue;
+        }
+        const upper = line.toUpperCase();
+        if (upper.startsWith('EHLO') || upper.startsWith('HELO')) {
+          socket.write('250-mock-smtp\r\n250 AUTH PLAIN\r\n');
+        } else if (upper.startsWith('AUTH PLAIN')) {
+          if (line.trim() === 'AUTH PLAIN') {
+            expectingAuthLine = true;
+            socket.write('334 \r\n');
+          } else {
+            socket.write('235 Auth OK\r\n');
+          }
+        } else if (upper.startsWith('MAIL FROM') || upper.startsWith('RCPT TO') || upper.startsWith('NOOP')) {
+          socket.write('250 OK\r\n');
+        } else if (upper === 'DATA') {
+          inData = true;
+          socket.write('354 Start mail input\r\n');
+          const endIdx = buffer.indexOf('\r\n.\r\n');
+          if (endIdx !== -1) {
+            capturedEmails.push(buffer.slice(0, endIdx));
+            buffer = buffer.slice(endIdx + 5);
+            inData = false;
+            socket.write('250 Message queued\r\n');
+          }
+        } else if (upper === 'QUIT') {
+          socket.write('221 Bye\r\n');
+          socket.end();
+        } else {
+          socket.write('250 OK\r\n');
+        }
+      }
+    });
+  });
+  return server;
+}
+
+async function listenLocal(srv, port = 0) {
+  await new Promise((resolve) => srv.listen(port, '127.0.0.1', resolve));
+  return srv.address().port;
+}
 
 async function startTestBackend(extraEnv = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-sec-test-'));
@@ -410,43 +504,50 @@ test('backend HTTP, credential encryption, SSRF protection, and WebSocket contro
     });
     assert.equal(destMissingEditRes.status, 404);
 
-    // Verify FTP destination secret retention during edit & verify-by-id
-    const ftpCreateRes = await fetch(`${base}/api/destinations`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Cookie: sessionCookie,
-        'X-Forwarded-For': '203.0.113.20',
-      },
-      body: JSON.stringify({
-        name: 'Legacy FTP',
-        type: 'ftp',
-        config: { host: 'ftp.example.com', user: 'ftpuser', password: 'FtpPassword!' },
-      }),
-    });
-    const ftpData = await ftpCreateRes.json();
-    assert.equal(ftpCreateRes.status, 201);
+    // Verify FTP destination secret retention during edit & real verify-by-id
+    const mockFtp = createMockFtpServer();
+    const ftpPort = await listenLocal(mockFtp);
+    try {
+      const ftpCreateRes = await fetch(`${base}/api/destinations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: sessionCookie,
+          'X-Forwarded-For': '203.0.113.20',
+        },
+        body: JSON.stringify({
+          name: 'Legacy FTP',
+          type: 'ftp',
+          config: { host: '127.0.0.1', port: ftpPort, user: 'ftpuser', password: 'FtpPassword!' },
+        }),
+      });
+      const ftpData = await ftpCreateRes.json();
+      assert.equal(ftpCreateRes.status, 201);
 
-    const ftpVerifyByIdRes = await fetch(`${base}/api/destinations/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Cookie: sessionCookie,
-        'X-Forwarded-For': '203.0.113.20',
-      },
-      body: JSON.stringify({
-        id: ftpData.id,
-        type: 'ftp',
-        config: { host: 'ftp.example.com', user: 'ftpuser', password: '********' },
-      }),
-    });
-    assert.equal(ftpVerifyByIdRes.status, 200);
+      const ftpVerifyByIdRes = await fetch(`${base}/api/destinations/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: sessionCookie,
+          'X-Forwarded-For': '203.0.113.20',
+        },
+        body: JSON.stringify({
+          id: ftpData.id,
+          type: 'ftp',
+          config: { host: '127.0.0.1', port: ftpPort, user: 'ftpuser', password: '********' },
+        }),
+      });
+      assert.equal(ftpVerifyByIdRes.status, 200);
 
-    const ftpDeleteRes = await fetch(`${base}/api/destinations/${ftpData.id}`, {
-      method: 'DELETE',
-      headers: { Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.20' },
-    });
-    assert.equal(ftpDeleteRes.status, 200);
+      const ftpDeleteRes = await fetch(`${base}/api/destinations/${ftpData.id}`, {
+        method: 'DELETE',
+        headers: { Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.20' },
+      });
+      assert.equal(ftpDeleteRes.status, 200);
+    } finally {
+      mockFtp.closeAllConnections?.();
+      await new Promise((resolve) => mockFtp.close(resolve));
+    }
 
     const tzRes = await fetch(`${base}/api/settings/timezone`, {
       method: 'POST',
@@ -483,10 +584,15 @@ test('backend HTTP, credential encryption, SSRF protection, and WebSocket contro
     });
     const viewerCookie = viewerLogin.headers.get('set-cookie').split(';')[0];
 
-    for (const adminRoute of ['/api/users', '/api/settings', '/api/update/status', '/api/update/backups']) {
+    for (const adminRoute of ['/api/users', '/api/settings', '/api/update/status', '/api/update/backups', '/api/notifications/logs']) {
       const r = await fetch(`${base}${adminRoute}`, { headers: { Cookie: viewerCookie } });
       assert.equal(r.status, 403, `Expected 403 for viewer on ${adminRoute}`);
     }
+    const viewerHealthCheck = await fetch(`${base}/api/destinations/check-health`, {
+      method: 'POST',
+      headers: { Cookie: viewerCookie },
+    });
+    assert.equal(viewerHealthCheck.status, 403);
     const viewerEditDest = await fetch(`${base}/api/destinations/${destData.id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', Cookie: viewerCookie },
@@ -642,5 +748,278 @@ test('downtime grace period ignores brief reconnects and records sustained outag
     testDb.close();
   } finally {
     cleanup();
+  }
+});
+
+test('notification triggers: event gating, downtime recovery, backup outcomes, destination health transitions, and delivery logs', async () => {
+  const capturedEmails = [];
+  const smtpServer = createMockSmtpServer(capturedEmails);
+  const smtpPort = await listenLocal(smtpServer);
+
+  let ftpServer = createMockFtpServer();
+  const ftpPort = await listenLocal(ftpServer);
+
+  const { base, cleanup } = await startTestBackend({ OFFLINE_GRACE_MS: '600' });
+
+  try {
+    const loginRes = await fetch(`${base}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const sessionCookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+    // Configure SMTP channel + triggers (backup_started OFF)
+    const saveNotifRes = await fetch(`${base}/api/settings/notifications`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.30' },
+      body: JSON.stringify({
+        notification_enabled_smtp: 'true',
+        notification_smtp_host: '127.0.0.1',
+        notification_smtp_port: String(smtpPort),
+        notification_smtp_user: 'alerts@example.com',
+        notification_smtp_pass: 'smtp-pass-123',
+        notification_smtp_from: 'alerts@example.com',
+        notification_smtp_to: 'ops@example.com',
+        notify_on_downtime: 'true',
+        notify_on_backup_failed: 'true',
+        notify_on_backup_success: 'true',
+        notify_on_backup_started: 'false',
+        notify_on_destination_error: 'true',
+        notify_on_telemetry: 'true',
+        destination_check_interval_minutes: 0,
+      }),
+    });
+    assert.equal(saveNotifRes.status, 200);
+
+    // 1. Test SMTP button logs test delivery and delivers email
+    const testSmtpRes = await fetch(`${base}/api/settings/notifications/test-smtp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.30' },
+      body: JSON.stringify({
+        host: '127.0.0.1',
+        port: String(smtpPort),
+        user: 'alerts@example.com',
+        pass: '********',
+        from: 'alerts@example.com',
+        to: 'ops@example.com',
+      }),
+    });
+    assert.equal(testSmtpRes.status, 200);
+    assert.ok(capturedEmails.some((e) => e.includes('SMTP Alert Test')));
+
+    // 2. Destination health monitoring: healthy -> unreachable (single alert) -> recovered
+    const destCreateRes = await fetch(`${base}/api/destinations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.30' },
+      body: JSON.stringify({
+        name: 'Hetzner FTP',
+        type: 'ftp',
+        config: { host: '127.0.0.1', port: ftpPort, user: 'ftpuser', password: 'secret' },
+      }),
+    });
+    assert.equal(destCreateRes.status, 201);
+
+    const checkHealthy = await (await fetch(`${base}/api/destinations/check-health`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.30' },
+    })).json();
+    assert.equal(checkHealthy.healthy, 1);
+    assert.equal(checkHealthy.unreachable, 0);
+
+    // Take FTP down and verify only 1 unreachable alert is dispatched across repeated checks
+    ftpServer.closeAllConnections?.();
+    await new Promise((resolve) => ftpServer.close(resolve));
+    const checkDown1 = await (await fetch(`${base}/api/destinations/check-health`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.30' },
+    })).json();
+    assert.equal(checkDown1.unreachable, 1);
+
+    await fetch(`${base}/api/destinations/check-health`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.30' },
+    });
+
+    await new Promise((r) => setTimeout(r, 300));
+    const unreachableEmails = capturedEmails.filter((e) => e.includes('Backup Destination Unreachable: Hetzner FTP'));
+    assert.equal(unreachableEmails.length, 1);
+
+    // Bring FTP back up on the same port and confirm recovery notification
+    ftpServer = createMockFtpServer();
+    await listenLocal(ftpServer, ftpPort);
+    const checkRecovered = await (await fetch(`${base}/api/destinations/check-health`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.30' },
+    })).json();
+    assert.equal(checkRecovered.healthy, 1);
+
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(capturedEmails.filter((e) => e.includes('Backup Destination Recovered: Hetzner FTP')).length, 1);
+
+    // 3. Backup outcomes & first-time connect vs downtime/recovery notifications
+    const agentRes = await fetch(`${base}/api/agents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.30' },
+      body: JSON.stringify({ id: 'agent_notif_test' }),
+    });
+    const agentData = await agentRes.json();
+    const destId = (await destCreateRes.json()).id;
+
+    const jobRes = await fetch(`${base}/api/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie, 'X-Forwarded-For': '203.0.113.30' },
+      body: JSON.stringify({
+        agent_id: 'agent_notif_test',
+        name: 'Nightly Archive',
+        source_paths: ['/var/www'],
+        destination_id: destId,
+        cron_schedule: '0 2 * * *',
+      }),
+    });
+    const jobData = await jobRes.json();
+
+    const sock1 = io(base, {
+      auth: { token: agentData.token, agent_id: 'agent_notif_test' },
+      reconnection: false,
+    });
+    await new Promise((resolve) => sock1.once('connect', resolve));
+    sock1.emit('agent:register', {
+      id: 'agent_notif_test',
+      hostname: 'notif-server',
+      ip_address: '10.0.0.9',
+      platform: 'linux',
+    });
+    await new Promise((r) => setTimeout(r, 200));
+
+    // Initial register must NOT trigger recovery email
+    assert.equal(capturedEmails.filter((e) => e.includes('Agent Server Recovered')).length, 0);
+
+    // Running -> success & running -> failed (started suppressed because notify_on_backup_started is false)
+    sock1.emit('agent:job_status', {
+      history_id: 'hist-n1',
+      job_id: jobData.id,
+      status: 'running',
+      progress: 10,
+      logs: 'Started',
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    sock1.emit('agent:job_status', {
+      history_id: 'hist-n1',
+      job_id: jobData.id,
+      status: 'success',
+      progress: 100,
+      file_size: 2048576,
+      archive_name: 'nightly-2026.tar.gz',
+      logs: 'Done',
+    });
+
+    sock1.emit('agent:job_status', {
+      history_id: 'hist-n2',
+      job_id: jobData.id,
+      status: 'running',
+      progress: 10,
+      logs: 'Started',
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    sock1.emit('agent:job_status', {
+      history_id: 'hist-n2',
+      job_id: jobData.id,
+      status: 'failed',
+      progress: 0,
+      logs: 'S3 timeout',
+    });
+    await new Promise((r) => setTimeout(r, 350));
+
+    assert.equal(capturedEmails.filter((e) => e.includes('Backup Job Started')).length, 0);
+    assert.equal(capturedEmails.filter((e) => e.includes('Backup Job Succeeded: Nightly Archive')).length, 1);
+    assert.equal(capturedEmails.filter((e) => e.includes('Backup Job FAILED: Nightly Archive')).length, 1);
+
+    // Disconnect past grace -> offline alert, reconnect -> recovery alert
+    sock1.close();
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.equal(capturedEmails.filter((e) => e.includes('Agent Server Offline: notif-server')).length, 1);
+
+    const sock2 = io(base, {
+      auth: { token: agentData.token, agent_id: 'agent_notif_test' },
+      reconnection: false,
+    });
+    await new Promise((resolve) => sock2.once('connect', resolve));
+    sock2.emit('agent:register', {
+      id: 'agent_notif_test',
+      hostname: 'notif-server',
+      ip_address: '10.0.0.9',
+      platform: 'linux',
+    });
+    await new Promise((r) => setTimeout(r, 350));
+    assert.equal(capturedEmails.filter((e) => e.includes('Agent Server Recovered: notif-server')).length, 1);
+
+    // 4. Notification delivery log audit check
+    const logsRes = await fetch(`${base}/api/notifications/logs`, { headers: { Cookie: sessionCookie } });
+    assert.equal(logsRes.status, 200);
+    const logsList = await logsRes.json();
+    assert.ok(logsList.some((r) => r.event_type === 'destination' && r.status === 'sent'));
+    assert.ok(logsList.some((r) => r.event_type === 'backup_success' && r.status === 'sent'));
+    assert.ok(logsList.some((r) => r.event_type === 'backup_failed' && r.status === 'sent'));
+    assert.ok(logsList.some((r) => r.event_type === 'downtime' && r.subject.includes('Recovered')));
+
+    sock2.close();
+  } finally {
+    cleanup();
+    smtpServer.closeAllConnections?.();
+    await new Promise((resolve) => smtpServer.close(resolve));
+    try { ftpServer.closeAllConnections?.(); await new Promise((resolve) => ftpServer.close(resolve)); } catch (_) {}
+  }
+});
+
+test('Telegram notifications use HTML escaping safely for underscores and angle brackets', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-tg-test-'));
+  const tmpBackend = path.join(tmpDir, 'backend');
+  fs.mkdirSync(path.join(tmpBackend, 'data'), { recursive: true });
+  for (const f of ['notification-util.js', 'database.js', 'auth-util.js', 'crypto-util.js', 'package.json']) {
+    fs.copyFileSync(path.join(backendDir, f), path.join(tmpBackend, f));
+  }
+  fs.symlinkSync(path.join(backendDir, 'node_modules'), path.join(tmpBackend, 'node_modules'));
+
+  const prevKey = process.env.ENCRYPTION_KEY;
+  const prevFetch = global.fetch;
+  process.env.ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+
+  const requests = [];
+  global.fetch = async (url, init) => {
+    requests.push({ url, body: JSON.parse(init.body) });
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+
+  try {
+    const tmpDb = require(path.join(tmpBackend, 'database.js'));
+    const cryptoUtil = require(path.join(tmpBackend, 'crypto-util.js'));
+    const notifUtil = require(path.join(tmpBackend, 'notification-util.js'));
+
+    tmpDb.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('notification_enabled_telegram', 'true')").run();
+    tmpDb.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('notification_telegram_bot_token', ?)").run(
+      cryptoUtil.encrypt('123456:ABCdefGHIjklMNOpqrsTUVwxyz1234')
+    );
+    tmpDb.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('notification_telegram_chat_id', '-1001234567890')").run();
+
+    await notifUtil.sendNotification(
+      'Agent Server Offline: agent_4988',
+      'Error in <backup> script & path_with_underscores',
+      { eventType: 'downtime' }
+    );
+
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].body.parse_mode, 'HTML');
+    assert.ok(requests[0].body.text.includes('agent_4988'));
+    assert.ok(requests[0].body.text.includes('&lt;backup&gt; script &amp; path_with_underscores'));
+
+    const savedLog = tmpDb.prepare("SELECT event_type, channel, status FROM notification_logs ORDER BY id DESC LIMIT 1").get();
+    assert.deepEqual(savedLog, { event_type: 'downtime', channel: 'telegram', status: 'sent' });
+  } finally {
+    global.fetch = prevFetch;
+    if (prevKey === undefined) delete process.env.ENCRYPTION_KEY;
+    else process.env.ENCRYPTION_KEY = prevKey;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

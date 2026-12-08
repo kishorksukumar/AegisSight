@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.8.0] - 2026-12-08
+
+### Added
+- **Dedicated Notifications Panel**: Added a dedicated `/notifications` page (`Notifications.jsx`) accessible from the main navigation sidebar (with a quick link card in `Settings.jsx`), centralizing SMTP Email & Telegram Bot settings, per-event notification triggers, destination health check intervals, CPU/RAM thresholds, and an audit log of recent alert deliveries (`GET /api/notifications/logs`, `DELETE /api/notifications/logs`).
+- **Event-Type Notification Toggles**: Added granular toggles for **Server Downtime & Recovery** (`notify_on_downtime`), **Backup Failures** (`notify_on_backup_failed`), **Successful Backups** (`notify_on_backup_success`), **Backup Job Started** (`notify_on_backup_started`, default off to minimize noise), **Destination Connection Health** (`notify_on_destination_error`), and **CPU & RAM Thresholds** (`notify_on_telemetry`).
+- **Downtime Recovery Alerts**: Agents transitioning back from `offline` to `online` after a recorded outage now trigger an `"Agent Server Recovered"` notification with exact downtime duration.
+- **Background Destination Health Monitoring**: Added real network probes across **S3/MinIO** (`HeadBucketCommand`), **FTP** (`basic-ftp`), and **SFTP/SCP** (`ssh2-sftp-client` with SHA256 host key verification + SSRF guard) on both `POST /api/destinations/verify` and a configurable background monitor (`destination_check_interval_minutes`, default 10 min) + `POST /api/destinations/check-health`, surfacing live `HEALTHY` / `UNREACHABLE` / `UNCHECKED` badges on the **Destinations** view and firing state-transition alerts on failure and recovery.
+
+### Fixed
+- **Telegram Alert Formatting**: Switched Telegram dispatch in `notification-util.js` from legacy `Markdown` to HTML (`parse_mode: 'HTML'`) with `<`, `>`, `&` escaping so underscores (e.g. `agent_4988`), paths, and error logs never break Telegram message parsing.
+
+### Testing
+- **End-to-End Notification & Health Tests**: Extended `master-app/backend/test/security.test.js` with mock SMTP and FTP servers verifying event gating, downtime/recovery emails, destination failure -> recovery transitions without alert spam, `notification_logs` audit persistence, RBAC enforcement, and Telegram HTML escaping.
+
 ## [0.7.3] - 2026-12-04
 
 ### Added

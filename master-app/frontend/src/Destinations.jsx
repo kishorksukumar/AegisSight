@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { apiFetch } from './api';
+import { io } from 'socket.io-client';
 import {
   Box, Card, CardContent, Typography, Button, TextField, MenuItem,
   Select, InputLabel, FormControl, Grid, Paper, Table, TableBody,
@@ -15,8 +16,35 @@ import {
   Storage as StorageIcon,
   Power as PowerIcon,
   Edit as EditIcon,
-  Delete as DeleteIcon
+  Delete as DeleteIcon,
+  CheckCircle as HealthyIcon,
+  Error as UnreachableIcon,
+  Info as UnknownIcon,
+  Refresh as RefreshIcon
 } from '@mui/icons-material';
+
+function DestinationHealthChip({ dest }) {
+  const status = dest.health_status || 'unknown';
+  if (status === 'healthy') {
+    return (
+      <Tooltip title={dest.last_health_check ? `Verified ${new Date(`${dest.last_health_check}Z`).toLocaleString()}` : 'Reachable'}>
+        <Chip icon={<HealthyIcon sx={{ fontSize: '15px !important' }} />} label="HEALTHY" color="success" variant="outlined" size="small" />
+      </Tooltip>
+    );
+  }
+  if (status === 'unreachable') {
+    return (
+      <Tooltip title={dest.health_error || 'Destination unreachable'}>
+        <Chip icon={<UnreachableIcon sx={{ fontSize: '15px !important' }} />} label="UNREACHABLE" color="error" variant="outlined" size="small" />
+      </Tooltip>
+    );
+  }
+  return (
+    <Tooltip title="Not checked in background yet">
+      <Chip icon={<UnknownIcon sx={{ fontSize: '15px !important' }} />} label="UNCHECKED" variant="outlined" size="small" />
+    </Tooltip>
+  );
+}
 
 const API_URL = '/api';
 
@@ -50,11 +78,12 @@ export default function Destinations() {
 
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleteError, setDeleteError] = useState('');
+  const [checkingHealth, setCheckingHealth] = useState(false);
   const [toast, setToast] = useState({ open: false, message: '', severity: 'success' });
 
-  const fetchDestinations = useCallback(async () => {
+  const fetchDestinations = useCallback(async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const res = await apiFetch(`${API_URL}/destinations`);
       if (res.ok) {
         const data = await res.json();
@@ -63,7 +92,7 @@ export default function Destinations() {
     } catch (e) {
       console.error('Failed to fetch destinations:', e);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
@@ -72,10 +101,35 @@ export default function Destinations() {
     Promise.resolve().then(() => {
       if (active) fetchDestinations();
     });
+    const socket = io({ withCredentials: true });
+    socket.on('dashboard:destinations_updated', () => fetchDestinations(true));
     return () => {
       active = false;
+      socket.disconnect();
     };
   }, [fetchDestinations]);
+
+  const handleCheckHealth = async () => {
+    setCheckingHealth(true);
+    try {
+      const res = await apiFetch(`${API_URL}/destinations/check-health`, { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) {
+        setToast({
+          open: true,
+          message: `Checked ${data.checked} destination(s): ${data.healthy} healthy, ${data.unreachable} unreachable.`,
+          severity: data.unreachable > 0 ? 'warning' : 'success',
+        });
+        fetchDestinations(true);
+      } else {
+        setToast({ open: true, message: data.error || 'Health check failed.', severity: 'error' });
+      }
+    } catch {
+      setToast({ open: true, message: 'Failed to check destination health.', severity: 'error' });
+    } finally {
+      setCheckingHealth(false);
+    }
+  };
 
   const resetForm = () => {
     setEditingId(null);
@@ -249,14 +303,26 @@ export default function Destinations() {
             Configure encrypted offsite targets (AWS S3, MinIO, SFTP, FTP)
           </Typography>
         </Box>
-        <Button
-          variant="contained"
-          color={showForm ? 'secondary' : 'primary'}
-          startIcon={showForm ? <CloseIcon /> : <AddIcon />}
-          onClick={handleOpenCreate}
-        >
-          {showForm ? 'Close Form' : 'Add Destination'}
-        </Button>
+        <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
+          <Button
+            type="button"
+            variant="outlined"
+            color="secondary"
+            startIcon={checkingHealth ? <CircularProgress size={16} color="inherit" /> : <RefreshIcon />}
+            onClick={handleCheckHealth}
+            disabled={checkingHealth}
+          >
+            {checkingHealth ? 'Checking...' : 'Check Health'}
+          </Button>
+          <Button
+            variant="contained"
+            color={showForm ? 'secondary' : 'primary'}
+            startIcon={showForm ? <CloseIcon /> : <AddIcon />}
+            onClick={handleOpenCreate}
+          >
+            {showForm ? 'Close Form' : 'Add Destination'}
+          </Button>
+        </Stack>
       </Box>
 
       {showForm && (
@@ -527,13 +593,16 @@ export default function Destinations() {
                     <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "'JetBrains Mono', monospace", display: 'block', mb: 0.75 }} noWrap>
                       {d.id}
                     </Typography>
-                    <Chip
-                      icon={d.type === 's3' ? <CloudIcon /> : <PowerIcon />}
-                      label={d.type.toUpperCase()}
-                      color="primary"
-                      variant="outlined"
-                      size="small"
-                    />
+                    <Stack direction="row" spacing={0.75} flexWrap="wrap">
+                      <Chip
+                        icon={d.type === 's3' ? <CloudIcon /> : <PowerIcon />}
+                        label={d.type.toUpperCase()}
+                        color="primary"
+                        variant="outlined"
+                        size="small"
+                      />
+                      <DestinationHealthChip dest={d} />
+                    </Stack>
                   </Box>
                   <Stack direction="row" spacing={0.5} sx={{ flexShrink: 0 }}>
                     <Tooltip title="Edit Destination">
@@ -574,6 +643,7 @@ export default function Destinations() {
                   <TableRow>
                     <TableCell>Name</TableCell>
                     <TableCell>Type</TableCell>
+                    <TableCell>Health</TableCell>
                     <TableCell>ID</TableCell>
                     <TableCell align="right">Actions</TableCell>
                   </TableRow>
@@ -592,6 +662,9 @@ export default function Destinations() {
                           variant="outlined"
                           size="small"
                         />
+                      </TableCell>
+                      <TableCell>
+                        <DestinationHealthChip dest={d} />
                       </TableCell>
                       <TableCell sx={{ fontFamily: "'JetBrains Mono', monospace", color: 'text.secondary' }}>{d.id}</TableCell>
                       <TableCell align="right">

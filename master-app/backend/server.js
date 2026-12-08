@@ -17,6 +17,8 @@ const cookie = require('cookie');
 const morgan = require('morgan');
 const compression = require('compression');
 const { S3Client, HeadBucketCommand } = require('@aws-sdk/client-s3');
+const ftp = require('basic-ftp');
+const SftpClient = require('ssh2-sftp-client');
 
 const db = require('./database');
 const { encrypt, decrypt, decryptOrLegacy, isEncryptedPayload } = require('./crypto-util');
@@ -62,6 +64,23 @@ const ALLOWED_NOTIFICATION_KEYS = new Set([
   'notification_enabled_telegram',
   'notification_cpu_threshold',
   'notification_ram_threshold',
+  'notify_on_downtime',
+  'notify_on_backup_failed',
+  'notify_on_backup_success',
+  'notify_on_backup_started',
+  'notify_on_destination_error',
+  'notify_on_telemetry',
+  'destination_check_interval_minutes',
+]);
+const BOOLEAN_NOTIFICATION_KEYS = new Set([
+  'notification_enabled_smtp',
+  'notification_enabled_telegram',
+  'notify_on_downtime',
+  'notify_on_backup_failed',
+  'notify_on_backup_success',
+  'notify_on_backup_started',
+  'notify_on_destination_error',
+  'notify_on_telemetry',
 ]);
 const SECRET_NOTIFICATION_KEYS = new Set([
   'notification_smtp_pass',
@@ -286,7 +305,10 @@ function redactHistoryRow(row) {
 }
 
 function getRedactedDestinations() {
-  const raw = db.prepare('SELECT id, name, type, config FROM destinations').all();
+  const raw = db.prepare(`
+    SELECT id, name, type, config, health_status, health_error, last_health_check
+    FROM destinations
+  `).all();
   return raw.map((d) => {
     const rawConfig = decrypt(d.config);
     let parsedConfig = {};
@@ -297,8 +319,139 @@ function getRedactedDestinations() {
         if (parsedConfig.password) parsedConfig.password = '********';
       } catch (_) {}
     }
-    return { ...d, config: parsedConfig };
+    return {
+      id: d.id,
+      name: d.name,
+      type: d.type,
+      config: parsedConfig,
+      health_status: d.health_status || 'unknown',
+      health_error: d.health_error || '',
+      last_health_check: d.last_health_check || null,
+    };
   });
+}
+
+async function assertSafeHostAsync(hostRaw) {
+  const host = String(hostRaw || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host.length > 253) {
+    throw new Error('Destination host is invalid');
+  }
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata.aws.internal' ||
+    (host.endsWith('.internal') && host.includes('metadata'))
+  ) {
+    throw new Error('Destination host is not allowed');
+  }
+  if (net.isIP(host)) {
+    if (isForbiddenMetadataIp(host)) {
+      throw new Error('Destination IP is not allowed');
+    }
+    return host;
+  }
+  try {
+    const records = await dns.lookup(host, { all: true });
+    for (const rec of records) {
+      if (isForbiddenMetadataIp(rec.address)) {
+        throw new Error('Destination host resolves to a restricted address');
+      }
+    }
+  } catch (err) {
+    if (err.message.includes('restricted') || err.message.includes('not allowed')) throw err;
+  }
+  return host;
+}
+
+function buildSshHostVerifier(expectedRaw) {
+  const expected = typeof expectedRaw === 'string' ? expectedRaw.trim() : '';
+  if (!expected) return undefined;
+  return (keyBuffer) => {
+    try {
+      const digest = crypto.createHash('sha256').update(keyBuffer).digest();
+      const actualBase64 = `SHA256:${digest.toString('base64').replace(/=+$/, '')}`;
+      if (expected.startsWith('SHA256:')) {
+        const a = Buffer.from(actualBase64);
+        const b = Buffer.from(expected);
+        return a.length === b.length && crypto.timingSafeEqual(a, b);
+      }
+      const actualHex = digest.toString('hex');
+      const normalizedExpected = expected.replace(/:/g, '').toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(normalizedExpected)) return false;
+      return crypto.timingSafeEqual(Buffer.from(actualHex), Buffer.from(normalizedExpected));
+    } catch (_) {
+      return false;
+    }
+  };
+}
+
+function sanitizeDestinationError(err, config = {}) {
+  let msg = String(err && err.message ? err.message : err || 'Destination connection failed');
+  for (const secret of [config.password, config.secretAccessKey, config.accessKeyId]) {
+    if (typeof secret === 'string' && secret.length >= 4) {
+      msg = msg.split(secret).join('[REDACTED]');
+    }
+  }
+  return msg;
+}
+
+async function probeDestinationConnection(type, normalized) {
+  if (type === 's3') {
+    const s3Opts = {
+      region: normalized.region,
+      credentials: {
+        accessKeyId: normalized.accessKeyId,
+        secretAccessKey: normalized.secretAccessKey,
+      },
+    };
+    if (normalized.endpoint) {
+      s3Opts.endpoint = await assertSafeS3EndpointAsync(normalized.endpoint);
+      s3Opts.forcePathStyle = true;
+    }
+    const client = new S3Client(s3Opts);
+    await client.send(
+      new HeadBucketCommand({ Bucket: normalized.bucket }),
+      { abortSignal: AbortSignal.timeout(10000) }
+    );
+    return;
+  }
+
+  await assertSafeHostAsync(normalized.host);
+
+  if (type === 'ftp') {
+    const client = new ftp.Client(10000);
+    try {
+      await client.access({
+        host: normalized.host,
+        port: Number(normalized.port) || 21,
+        user: normalized.user,
+        password: normalized.password,
+        secure: Boolean(normalized.secure),
+      });
+    } finally {
+      client.close();
+    }
+    return;
+  }
+
+  if (type === 'sftp' || type === 'scp') {
+    const sftp = new SftpClient();
+    const hostVerifier = buildSshHostVerifier(normalized.hostFingerprint);
+    try {
+      await sftp.connect({
+        host: normalized.host,
+        port: Number(normalized.port) || 22,
+        username: normalized.user,
+        password: normalized.password,
+        readyTimeout: 10000,
+        ...(hostVerifier ? { hostVerifier } : {}),
+      });
+    } finally {
+      try { await sftp.end(); } catch (_) {}
+    }
+    return;
+  }
+
+  throw new Error(`Unsupported destination type: ${type}`);
 }
 
 function resolveDestinationSecret(providedValue, existingEncryptedJson, fieldName) {
@@ -370,6 +523,14 @@ function normalizeDestinationConfig(type, config, existingEncryptedJson = null) 
     }
     const hostFingerprint = typeof config.hostFingerprint === 'string' ? config.hostFingerprint.trim() : '';
     return { host, port: String(portNum), user, password, hostFingerprint };
+  }
+
+  if (config.port !== undefined && config.port !== null && String(config.port).trim() !== '') {
+    const portNum = Number(config.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error('Port must be between 1 and 65535.');
+    }
+    return { host, port: String(portNum), user, password };
   }
 
   return { host, user, password };
@@ -795,9 +956,20 @@ app.post('/api/settings/notifications', strictLimiter, requireAdmin, (req, res) 
       return res.status(400).json({ error: 'RAM threshold must be between 1 and 100' });
     }
   }
+  if (payload.destination_check_interval_minutes !== undefined) {
+    const intervalVal = Number(payload.destination_check_interval_minutes);
+    if (!Number.isInteger(intervalVal) || intervalVal < 0 || intervalVal > 1440) {
+      return res.status(400).json({ error: 'Destination check interval must be an integer between 0 and 1440 minutes' });
+    }
+  }
 
   for (const [key, rawVal] of Object.entries(payload)) {
     if (!ALLOWED_NOTIFICATION_KEYS.has(key)) continue;
+    if (BOOLEAN_NOTIFICATION_KEYS.has(key)) {
+      const normalizedBool = rawVal === true || rawVal === 'true' ? 'true' : 'false';
+      setSetting(key, normalizedBool);
+      continue;
+    }
     const strVal = rawVal === undefined || rawVal === null ? '' : String(rawVal);
 
     if (SECRET_NOTIFICATION_KEYS.has(key)) {
@@ -813,7 +985,33 @@ app.post('/api/settings/notifications', strictLimiter, requireAdmin, (req, res) 
       setSetting(key, strVal.slice(0, 512));
     }
   }
+  scheduleDestinationHealthCheck();
   res.json({ success: true });
+});
+
+app.get('/api/notifications/logs', requireAdmin, (req, res) => {
+  try {
+    const rows = db.prepare(`
+      SELECT id, event_type, channel, status, subject, message, error, created_at
+      FROM notification_logs
+      ORDER BY id DESC
+      LIMIT 100
+    `).all();
+    res.json(rows);
+  } catch (err) {
+    console.error('Error fetching notification logs:', err);
+    res.status(500).json({ error: 'Failed to load notification delivery logs' });
+  }
+});
+
+app.delete('/api/notifications/logs', strictLimiter, requireAdmin, (req, res) => {
+  try {
+    db.prepare('DELETE FROM notification_logs').run();
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Error clearing notification logs:', err);
+    res.status(500).json({ error: 'Failed to clear notification delivery logs' });
+  }
 });
 
 app.post('/api/settings/notifications/test-smtp', strictLimiter, requireAdmin, async (req, res) => {
@@ -969,7 +1167,7 @@ async function createSnapshot(label) {
 
 app.get('/api/update/status', requireAdmin, async (req, res) => {
   try {
-    const currentVersion = getSetting('app_version') || '0.7.3';
+    const currentVersion = getSetting('app_version') || '0.8.0';
     const currentCommit = getCurrentGitCommit();
     let latestRelease = null;
     let updateAvailable = false;
@@ -1569,8 +1767,11 @@ app.put('/api/destinations/:id', strictLimiter, requireAdmin, (req, res) => {
   }
 
   try {
-    db.prepare('UPDATE destinations SET name = ?, type = ?, config = ? WHERE id = ?')
-      .run(name.trim(), type, encrypt(JSON.stringify(sanitizedConfig)), id);
+    db.prepare(`
+      UPDATE destinations
+      SET name = ?, type = ?, config = ?, health_status = 'unknown', health_error = '', last_health_check = NULL
+      WHERE id = ?
+    `).run(name.trim(), type, encrypt(JSON.stringify(sanitizedConfig)), id);
 
     const linkedAgents = db.prepare('SELECT DISTINCT agent_id FROM backup_jobs WHERE destination_id = ?').all(id);
     for (const row of linkedAgents) {
@@ -1581,6 +1782,16 @@ app.put('/api/destinations/:id', strictLimiter, requireAdmin, (req, res) => {
   } catch (err) {
     console.error('Error updating destination:', err);
     res.status(500).json({ error: 'Failed to update destination.' });
+  }
+});
+
+app.post('/api/destinations/check-health', strictLimiter, requireAdmin, async (req, res) => {
+  try {
+    const summary = await runDestinationHealthCheck();
+    res.json({ success: true, ...summary });
+  } catch (err) {
+    console.error('Error running destination health check:', err);
+    res.status(500).json({ error: 'Failed to run destination health check.' });
   }
 });
 
@@ -1616,34 +1827,22 @@ app.post('/api/destinations/verify', strictLimiter, requireAdmin, async (req, re
     return res.status(400).json({ success: false, error: err.message });
   }
 
-  if (type === 's3') {
-    try {
-      const s3Opts = {
-        region: normalized.region,
-        credentials: {
-          accessKeyId: normalized.accessKeyId,
-          secretAccessKey: normalized.secretAccessKey,
-        },
-      };
-      if (normalized.endpoint) {
-        s3Opts.endpoint = await assertSafeS3EndpointAsync(normalized.endpoint);
-        s3Opts.forcePathStyle = true;
-      }
-      const client = new S3Client(s3Opts);
-      await client.send(new HeadBucketCommand({ Bucket: normalized.bucket }));
-      return res.json({ success: true });
-    } catch (err) {
-      console.error('[S3 Verify Error]', err.message);
-      return res.status(400).json({
-        success: false,
-        error: err.message.includes('not allowed') || err.message.includes('restricted')
-          ? err.message
-          : 'Could not connect to S3. Check your credentials, region, endpoint, and bucket name.',
-      });
+  try {
+    await probeDestinationConnection(type, normalized);
+    return res.json({ success: true });
+  } catch (err) {
+    const safeMsg = sanitizeDestinationError(err, normalized);
+    console.error(`[${type.toUpperCase()} Verify Error]`, safeMsg);
+    if (safeMsg.includes('not allowed') || safeMsg.includes('restricted')) {
+      return res.status(400).json({ success: false, error: safeMsg });
     }
+    return res.status(400).json({
+      success: false,
+      error: type === 's3'
+        ? 'Could not connect to S3. Check your credentials, region, endpoint, and bucket name.'
+        : `Could not connect to ${type.toUpperCase()} destination: ${safeMsg}`,
+    });
   }
-
-  return res.json({ success: true });
 });
 
 // ── Dynamic Agent Installer & Bundles ─────────────────────────────────────────
@@ -1657,7 +1856,7 @@ app.get('/api/install.sh', strictLimiter, (req, res) => {
 
   const installScript = `#!/bin/bash
 set -euo pipefail
-# AegisSight Agent Install Script v0.7.3
+# AegisSight Agent Install Script v0.8.0
 if [ -z "\${AGENT_ID:-}" ] || [ -z "\${AGENT_TOKEN:-}" ]; then
   echo "Error: AGENT_ID and AGENT_TOKEN must be set as environment variables."
   exit 1
@@ -1790,6 +1989,38 @@ function clearPendingOffline(agentId) {
   }
 }
 
+function formatOutageDuration(startTimeUtc) {
+  if (!startTimeUtc) return 'unknown duration';
+  const startMs = Date.parse(`${startTimeUtc}Z`);
+  if (!Number.isFinite(startMs)) return 'unknown duration';
+  const diffSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ${diffSec % 60}s`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ${mins % 60}m`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ${hours % 24}h`;
+}
+
+function notifyJobOutcome(status, jobId, jobName, hostname, safeArchive, safeFileSize, safeLogs) {
+  if (status === 'success') {
+    const sizeText = safeFileSize ? `${(safeFileSize / 1024 / 1024).toFixed(2)} MB` : 'N/A';
+    sendNotification(
+      `Backup Job Succeeded: ${jobName}`,
+      `Backup job "${jobName}" completed successfully on agent "${hostname}".\nArchive: ${safeArchive || 'N/A'} (${sizeText}).`,
+      { eventType: 'backup_success' }
+    );
+    cleanupExpiredBackups(jobId);
+  } else if (status === 'failed') {
+    sendNotification(
+      `Backup Job FAILED: ${jobName}`,
+      `Backup job "${jobName}" failed on agent "${hostname}".\nLogs:\n${safeLogs || 'No log details available.'}`,
+      { eventType: 'backup_failed' }
+    );
+  }
+}
+
 function markAgentOffline(agentId, logMessage, notifySubject, notifyBody) {
   clearPendingOffline(agentId);
   const current = db.prepare('SELECT status FROM agents WHERE id = ?').get(agentId);
@@ -1803,22 +2034,34 @@ function markAgentOffline(agentId, logMessage, notifySubject, notifyBody) {
     console.log(logMessage);
   }
   io.emit('dashboard:agents_updated');
-  sendNotification(notifySubject, notifyBody);
+  sendNotification(notifySubject, notifyBody, { eventType: 'downtime' });
   return true;
 }
 
 function recordDowntimeEvent(agentId, newStatus) {
   try {
-    const current = db.prepare('SELECT status FROM agents WHERE id = ?').get(agentId);
-    const oldStatus = current ? current.status : 'offline';
+    const current = db.prepare('SELECT status, hostname FROM agents WHERE id = ?').get(agentId);
+    if (!current) return;
 
-    if (oldStatus === 'online' && newStatus === 'offline') {
+    if (current.status === 'online' && newStatus === 'offline') {
       const openEvent = db.prepare('SELECT id FROM agent_downtime_events WHERE agent_id = ? AND end_time IS NULL').get(agentId);
       if (!openEvent) {
         db.prepare('INSERT INTO agent_downtime_events (agent_id, start_time) VALUES (?, CURRENT_TIMESTAMP)').run(agentId);
       }
-    } else if (oldStatus === 'offline' && newStatus === 'online') {
-      db.prepare('UPDATE agent_downtime_events SET end_time = CURRENT_TIMESTAMP WHERE agent_id = ? AND end_time IS NULL').run(agentId);
+    } else if (current.status === 'offline' && newStatus === 'online') {
+      const openEvent = db.prepare(
+        'SELECT id, start_time FROM agent_downtime_events WHERE agent_id = ? AND end_time IS NULL ORDER BY id DESC LIMIT 1'
+      ).get(agentId);
+      if (openEvent) {
+        db.prepare('UPDATE agent_downtime_events SET end_time = CURRENT_TIMESTAMP WHERE agent_id = ? AND end_time IS NULL').run(agentId);
+        const hostname = current.hostname || agentId;
+        const durationText = formatOutageDuration(openEvent.start_time);
+        sendNotification(
+          `Agent Server Recovered: ${hostname}`,
+          `Agent "${hostname}" (${agentId}) is back online after ${durationText} of downtime.`,
+          { eventType: 'downtime' }
+        );
+      }
     }
   } catch (err) {
     console.error('Error recording downtime event:', err);
@@ -2005,8 +2248,11 @@ io.on('connection', (socket) => {
         if (status === 'running') {
           sendNotification(
             `Backup Job Started: ${job.name}`,
-            `Backup job "${job.name}" has started running on agent "${hostname}".`
+            `Backup job "${job.name}" has started running on agent "${hostname}".`,
+            { eventType: 'backup_started' }
           );
+        } else {
+          notifyJobOutcome(status, job_id, job.name, hostname, safeArchive, safeFileSize, safeLogs);
         }
       } else {
         if (exists.job_id !== job_id) {
@@ -2030,19 +2276,8 @@ io.on('connection', (socket) => {
         params.push(history_id, job_id);
         db.prepare(query).run(...params);
 
-        if (exists.status === 'running' && (status === 'success' || status === 'failed')) {
-          if (status === 'success') {
-            sendNotification(
-              `Backup Job Succeeded: ${job.name}`,
-              `Backup job "${job.name}" completed successfully on agent "${hostname}".\nArchive: ${safeArchive || 'N/A'} (${safeFileSize ? (safeFileSize / 1024 / 1024).toFixed(2) + ' MB' : 'N/A'}).`
-            );
-            cleanupExpiredBackups(job_id);
-          } else {
-            sendNotification(
-              `Backup Job FAILED: ${job.name}`,
-              `Backup job "${job.name}" failed on agent "${hostname}".\nLogs:\n${safeLogs || 'No log details available.'}`
-            );
-          }
+        if (exists.status === 'running') {
+          notifyJobOutcome(status, job_id, job.name, hostname, safeArchive, safeFileSize, safeLogs);
         }
       }
 
@@ -2156,6 +2391,93 @@ setInterval(() => {
     console.error('Error checking stale agents:', err);
   }
 }, 30000).unref();
+
+let destinationHealthTimer = null;
+let isCheckingDestinationHealth = false;
+
+async function runDestinationHealthCheck() {
+  if (isCheckingDestinationHealth) {
+    return { checked: 0, healthy: 0, unreachable: 0, skipped: true };
+  }
+  isCheckingDestinationHealth = true;
+  let healthy = 0;
+  let unreachable = 0;
+  let checked = 0;
+
+  try {
+    const destinations = db.prepare('SELECT id, name, type, config, health_status FROM destinations').all();
+    for (const dest of destinations) {
+      checked += 1;
+      let parsedConfig = {};
+      try {
+        const decrypted = decrypt(dest.config);
+        parsedConfig = decrypted ? JSON.parse(decrypted) : {};
+        await probeDestinationConnection(dest.type, parsedConfig);
+        db.prepare("UPDATE destinations SET health_status = 'healthy', health_error = '', last_health_check = CURRENT_TIMESTAMP WHERE id = ?").run(dest.id);
+        healthy += 1;
+
+        if (dest.health_status === 'unreachable') {
+          sendNotification(
+            `Backup Destination Recovered: ${dest.name}`,
+            `Storage destination "${dest.name}" (${String(dest.type).toUpperCase()}) is reachable again.`,
+            { eventType: 'destination' }
+          );
+        }
+      } catch (err) {
+        const safeErr = sanitizeDestinationError(err, parsedConfig);
+        db.prepare("UPDATE destinations SET health_status = 'unreachable', health_error = ?, last_health_check = CURRENT_TIMESTAMP WHERE id = ?").run(safeErr.slice(0, 500), dest.id);
+        unreachable += 1;
+
+        if (dest.health_status !== 'unreachable') {
+          sendNotification(
+            `Backup Destination Unreachable: ${dest.name}`,
+            `Health check failed for storage destination "${dest.name}" (${String(dest.type).toUpperCase()}).\nReason: ${safeErr}`,
+            { eventType: 'destination' }
+          );
+        }
+      }
+    }
+
+    if (checked > 0) {
+      io.emit('dashboard:destinations_updated');
+    }
+    return { checked, healthy, unreachable };
+  } finally {
+    isCheckingDestinationHealth = false;
+  }
+}
+
+function scheduleDestinationHealthCheck() {
+  if (destinationHealthTimer) {
+    clearTimeout(destinationHealthTimer);
+    destinationHealthTimer = null;
+  }
+
+  const parsedOverrideMs = Number.parseInt(process.env.DESTINATION_CHECK_INTERVAL_MS ?? '', 10);
+  let intervalMs = 0;
+  if (Number.isFinite(parsedOverrideMs) && parsedOverrideMs > 0) {
+    intervalMs = parsedOverrideMs;
+  } else {
+    const minutes = Number.parseInt(getSetting('destination_check_interval_minutes') ?? '10', 10);
+    if (!Number.isFinite(minutes) || minutes <= 0) {
+      return;
+    }
+    intervalMs = minutes * 60 * 1000;
+  }
+
+  destinationHealthTimer = setTimeout(async () => {
+    try {
+      await runDestinationHealthCheck();
+    } catch (err) {
+      console.error('Error during scheduled destination health check:', err);
+    } finally {
+      scheduleDestinationHealthCheck();
+    }
+  }, intervalMs);
+  destinationHealthTimer.unref();
+}
+
+scheduleDestinationHealthCheck();
 
 // Global Express error handler — avoids leaking stack traces in responses
 app.use((err, req, res, next) => {

@@ -17,6 +17,7 @@ import {
   DarkMode as DarkIcon,
   SettingsBrightness as AutoIcon,
   EventNote as EventsIcon,
+  NotificationsActive as NotificationsIcon,
   Menu as MenuIcon
 } from '@mui/icons-material';
 import Dashboard from './Dashboard';
@@ -24,6 +25,7 @@ import Agents from './Agents';
 import AgentDetails from './AgentDetails';
 import Destinations from './Destinations';
 import Users from './Users';
+import Notifications from './Notifications';
 import Settings from './Settings';
 import Events from './Events';
 import Login from './Login';
@@ -37,6 +39,7 @@ const NAV_ITEMS = [
   { text: 'Server Agents', icon: <ServerIcon fontSize="small" />, path: '/agents' },
   { text: 'Outage Events', icon: <EventsIcon fontSize="small" />, path: '/events' },
   { text: 'Destinations', icon: <StorageIcon fontSize="small" />, path: '/destinations' },
+  { text: 'Notifications', icon: <NotificationsIcon fontSize="small" />, path: '/notifications' },
   { text: 'Users', icon: <PeopleIcon fontSize="small" />, path: '/users' },
   { text: 'Settings', icon: <SettingsIcon fontSize="small" />, path: '/settings' },
 ];
@@ -47,6 +50,7 @@ function getPageTitle(pathname) {
   if (pathname.startsWith('/agents')) return 'Server Agents';
   if (pathname.startsWith('/events')) return 'System Outage Events';
   if (pathname.startsWith('/destinations')) return 'Storage Destinations';
+  if (pathname.startsWith('/notifications')) return 'Notifications & Alerting';
   if (pathname.startsWith('/users')) return 'User Management';
   if (pathname.startsWith('/settings')) return 'System Settings';
   return 'AegisSight';
@@ -108,7 +112,7 @@ function AppShell({ onLogout, currentUser }) {
             </Typography>
           </Box>
         </Box>
-        <Chip label="v0.7.3" size="small" color="primary" variant="outlined" sx={{ height: 20, fontSize: '0.68rem' }} />
+        <Chip label="v0.8.0" size="small" color="primary" variant="outlined" sx={{ height: 20, fontSize: '0.68rem' }} />
       </Box>
 
       {/* Nav Links */}
@@ -357,6 +361,7 @@ function AppShell({ onLogout, currentUser }) {
             <Route path="/agents/:id" element={<AgentDetails />} />
             <Route path="/events" element={<Events />} />
             <Route path="/destinations" element={<Destinations />} />
+            <Route path="/notifications" element={<Notifications />} />
             <Route path="/users" element={<Users />} />
             <Route path="/settings" element={<Settings />} />
             <Route path="*" element={<Navigate to="/" replace />} />
