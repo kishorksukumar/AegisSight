@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.8.1] - 2026-12-08
+
+### Fixed
+- **Settings Page Blank Screen Crash**: Restored missing `Divider` import in `master-app/frontend/src/Settings.jsx` (which caused a runtime `ReferenceError` on the Settings route) and added null-safe handling on snapshot commit slices plus `flexShrink: 0` formatting on the Notification Panel shortcut button.
+- **In-App Update & WAL-Safe Rollback**: Updated `GET /api/update/status` to use SemVer ordering (`compareSemver`), detect host vs hardened-container update capabilities (`canSelfUpdate`), and supply a one-click copyable `./update.sh --version ...` host command when Docker socket updates are disabled. Updated `POST /api/update/rollback` to checkpoint/close SQLite cleanly, remove `-wal`/`-shm` sidecars before restoring snapshots, and exit cleanly so Docker (`restart: always`) reloads the restored DB reliably; updated `POST /api/update/apply` (when host-enabled) to preserve custom SSL Nginx configs across updates.
+- **Cross-Browser Timestamp Parsing**: Added `parseUtcDate()` helper in `Notifications.jsx` and `Destinations.jsx` so SQLite UTC timestamps (`YYYY-MM-DD HH:MM:SS`) parse safely across Safari/WebKit and Chromium without throwing `RangeError: Invalid time value`.
+
+### Added
+- **JSX Component Import Lint Guard**: Added `master-app/frontend/check-jsx.mjs` to `npm run lint` to verify every JSX component tag is explicitly imported or declared across all `.jsx` modules during CI.
+- **Snapshot Rollback Regression Test**: Added an end-to-end test verifying `GET /api/update/status` capability reporting and full WAL-safe database snapshot + rollback state restoration across backend restarts.
+
 ## [0.8.0] - 2026-12-08
 
 ### Added

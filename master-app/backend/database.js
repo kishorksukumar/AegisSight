@@ -102,7 +102,7 @@ try {
   db.prepare("ALTER TABLE backup_jobs ADD COLUMN retention_days INTEGER DEFAULT 0").run();
 } catch (e) {}
 
-const APP_VERSION = require('./package.json').version || '0.8.0';
+const APP_VERSION = require('./package.json').version || '0.8.1';
 
 // Seed default settings
 const settingsDefaults = {

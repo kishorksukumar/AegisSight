@@ -161,22 +161,24 @@ async function listenLocal(srv, port = 0) {
   return srv.address().port;
 }
 
-async function startTestBackend(extraEnv = {}) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-sec-test-'));
+async function startTestBackend(extraEnv = {}, existingTmpDir = null) {
+  const tmpDir = existingTmpDir || fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-sec-test-'));
   const testBackend = path.join(tmpDir, 'master-app/backend');
   const testAgentApp = path.join(tmpDir, 'agent-app');
-  fs.mkdirSync(path.join(testBackend, 'data'), { recursive: true });
-  fs.mkdirSync(testAgentApp, { recursive: true });
+  if (!existingTmpDir) {
+    fs.mkdirSync(path.join(testBackend, 'data'), { recursive: true });
+    fs.mkdirSync(testAgentApp, { recursive: true });
 
-  for (const f of ['server.js', 'database.js', 'auth-util.js', 'crypto-util.js', 'notification-util.js', 'package.json']) {
-    fs.copyFileSync(path.join(backendDir, f), path.join(testBackend, f));
+    for (const f of ['server.js', 'database.js', 'auth-util.js', 'crypto-util.js', 'notification-util.js', 'package.json']) {
+      fs.copyFileSync(path.join(backendDir, f), path.join(testBackend, f));
+    }
+    fs.symlinkSync(path.join(backendDir, 'node_modules'), path.join(testBackend, 'node_modules'));
+    fs.copyFileSync(path.join(repoRoot, 'agent-app/agent.js'), path.join(testAgentApp, 'agent.js'));
+    fs.copyFileSync(path.join(repoRoot, 'agent-app/backup.js'), path.join(testAgentApp, 'backup.js'));
   }
-  fs.symlinkSync(path.join(backendDir, 'node_modules'), path.join(testBackend, 'node_modules'));
-  fs.copyFileSync(path.join(repoRoot, 'agent-app/agent.js'), path.join(testAgentApp, 'agent.js'));
-  fs.copyFileSync(path.join(repoRoot, 'agent-app/backup.js'), path.join(testAgentApp, 'backup.js'));
 
   const port = 15200 + Math.floor(Math.random() * 5000);
-  const encKey = crypto.randomBytes(32).toString('hex');
+  const encKey = extraEnv.ENCRYPTION_KEY || crypto.randomBytes(32).toString('hex');
   const child = spawn('node', ['server.js'], {
     cwd: testBackend,
     env: {
@@ -212,9 +214,12 @@ async function startTestBackend(extraEnv = {}) {
 
   return {
     base: `http://127.0.0.1:${port}`,
+    tmpDir,
+    encKey,
     testBackend,
+    child,
     cleanup: () => {
-      child.kill('SIGTERM');
+      try { child.kill('SIGTERM'); } catch (_) {}
       fs.rmSync(tmpDir, { recursive: true, force: true });
     },
   };
@@ -1021,5 +1026,80 @@ test('Telegram notifications use HTML escaping safely for underscores and angle 
     if (prevKey === undefined) delete process.env.ENCRYPTION_KEY;
     else process.env.ENCRYPTION_KEY = prevKey;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('update status reports capabilities and WAL-safe snapshot rollback restores state cleanly', async () => {
+  const firstRun = await startTestBackend();
+  const { tmpDir, encKey, testBackend } = firstRun;
+  let secondRun = null;
+
+  try {
+    const loginRes = await fetch(`${firstRun.base}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+    });
+    const sessionCookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+    const statusRes = await fetch(`${firstRun.base}/api/update/status`, {
+      headers: { Cookie: sessionCookie },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.canSelfUpdate, false);
+    assert.ok(statusJson.hostUpdateCommand.includes('./update.sh'));
+
+    // Create agent before snapshot
+    await fetch(`${firstRun.base}/api/agents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ id: 'agent_before_snap' }),
+    });
+
+    const snapRes = await fetch(`${firstRun.base}/api/update/snapshot`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie },
+    });
+    assert.equal(snapRes.status, 200);
+    const { filename: snapFilename } = await snapRes.json();
+
+    // Mutate DB after snapshot (into SQLite WAL)
+    await fetch(`${firstRun.base}/api/agents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ id: 'agent_after_snap' }),
+    });
+
+    const exitPromise = new Promise((resolve) => firstRun.child.once('exit', (code) => resolve(code)));
+    const rollbackRes = await fetch(`${firstRun.base}/api/update/rollback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ filename: snapFilename }),
+    });
+    assert.equal(rollbackRes.status, 200);
+    const rollbackText = await rollbackRes.text();
+    assert.ok(rollbackText.includes('Database restored cleanly'));
+
+    const exitCode = await exitPromise;
+    assert.equal(exitCode, 0);
+    assert.equal(fs.existsSync(path.join(testBackend, 'data/aegissight.sqlite-wal')), false);
+
+    // Relaunch on the same restored directory and verify post-snapshot mutation was reverted
+    secondRun = await startTestBackend({ ENCRYPTION_KEY: encKey }, tmpDir);
+    const login2 = await fetch(`${secondRun.base}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+    });
+    const cookie2 = login2.headers.get('set-cookie').split(';')[0];
+    const agentsRes = await fetch(`${secondRun.base}/api/agents`, { headers: { Cookie: cookie2 } });
+    const agentsList = await agentsRes.json();
+    assert.ok(agentsList.some((a) => a.id === 'agent_before_snap'));
+    assert.equal(agentsList.some((a) => a.id === 'agent_after_snap'), false);
+  } finally {
+    try { firstRun.child.kill('SIGTERM'); } catch (_) {}
+    if (secondRun) secondRun.cleanup();
+    else fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

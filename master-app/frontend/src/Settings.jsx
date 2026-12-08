@@ -4,7 +4,7 @@ import { apiFetch } from './api';
 import {
   Box, Card, CardContent, Typography, Button, TextField, Paper,
   Table, TableBody, TableCell, TableContainer, TableHead, TableRow,
-  Grid, Alert, CircularProgress, Chip,
+  Grid, Alert, CircularProgress, Chip, Divider,
   useTheme, useMediaQuery, Stack, Dialog, DialogTitle,
   DialogContent, DialogActions
 } from '@mui/material';
@@ -18,7 +18,8 @@ import {
   Refresh as RefreshIcon,
   Backup as BackupIcon,
   SystemUpdate as UpdateIcon,
-  Notifications as NotificationsIcon
+  Notifications as NotificationsIcon,
+  ContentCopy as CopyIcon
 } from '@mui/icons-material';
 
 const API_URL = '/api';
@@ -84,6 +85,7 @@ export default function Settings() {
   const [rollbackConfirmFile, setRollbackConfirmFile] = useState(null);
   const [rollbackTarget, setRollbackTarget] = useState(null);
   const [rollbackLogs, setRollbackLogs] = useState('');
+  const [copiedCmd, setCopiedCmd] = useState(false);
   const rollbackLogsRef = useRef(null);
 
   const fetchSettings = useCallback(async () => {
@@ -258,11 +260,24 @@ export default function Settings() {
     setRollbackLogs('');
     try {
       await runStreamEndpoint(`${API_URL}/update/rollback`, { filename }, setRollbackLogs);
+      // Backend briefly restarts to reopen the restored SQLite file cleanly
+      await new Promise((r) => setTimeout(r, 2000));
       fetchBackups();
+      fetchSettings();
     } catch (e) {
       setRollbackLogs((prev) => `${prev}\nError: ${e.message}`);
     } finally {
       setRollbackTarget(null);
+    }
+  };
+
+  const copyUpdateCommand = async (cmd) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 2500);
+    } catch {
+      /* ignore clipboard error on insecure context */
     }
   };
 
@@ -303,7 +318,7 @@ export default function Settings() {
               App Version
             </Typography>
             <Typography variant="subtitle1" sx={{ fontWeight: 700, color: 'primary.main', mt: 0.5 }}>
-              v{settings.app_version || '0.8.0'}
+              v{settings.app_version || '0.8.1'}
             </Typography>
           </Grid>
           <Grid size={{ xs: 6, sm: 4 }}>
@@ -419,7 +434,14 @@ export default function Settings() {
               />
             </Stack>
           </Box>
-          <Button component={Link} to="/notifications" variant="contained" color="primary" startIcon={<NotificationsIcon />}>
+          <Button
+            component={Link}
+            to="/notifications"
+            variant="contained"
+            color="primary"
+            startIcon={<NotificationsIcon />}
+            sx={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+          >
             Open Notifications Panel
           </Button>
         </Box>
@@ -432,7 +454,7 @@ export default function Settings() {
             <Paper sx={{ p: 1.75, textAlign: 'center', border: `1px solid ${theme.palette.divider}`, borderRadius: 2 }}>
               <Typography variant="caption" color="text.secondary" display="block">Local Version</Typography>
               <Typography variant="h6" sx={{ fontWeight: 700, color: 'primary.main' }}>
-                v{updateStatus?.currentVersion || settings.app_version || '0.8.0'}
+                v{updateStatus?.currentVersion || settings.app_version || '0.8.1'}
               </Typography>
               {updateStatus?.currentCommit && (
                 <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "'JetBrains Mono', monospace" }}>
@@ -470,9 +492,11 @@ export default function Settings() {
         </Grid>
 
         <Box sx={{ display: 'flex', gap: 1.5, mb: 2, flexWrap: 'wrap' }}>
-          <Button variant="contained" color="primary" onClick={() => setUpdateConfirmOpen(true)} disabled={updateLoading}>
-            {updateLoading ? 'Updating...' : updateStatus?.updateAvailable ? 'Apply System Update' : 'Rebuild Containers'}
-          </Button>
+          {updateStatus?.canSelfUpdate && (
+            <Button variant="contained" color="primary" onClick={() => setUpdateConfirmOpen(true)} disabled={updateLoading}>
+              {updateLoading ? 'Updating...' : updateStatus?.updateAvailable ? 'Apply System Update' : 'Rebuild Containers'}
+            </Button>
+          )}
           <Button variant="outlined" color="inherit" onClick={fetchUpdateStatus} startIcon={<RefreshIcon />}>
             Refresh Status
           </Button>
@@ -480,6 +504,40 @@ export default function Settings() {
             {snapshotting ? 'Saving...' : 'Take Snapshot'}
           </Button>
         </Box>
+
+        {updateStatus && !updateStatus.canSelfUpdate && (
+          <Alert
+            severity={updateStatus.updateAvailable ? 'info' : 'success'}
+            sx={{ mb: 2 }}
+            action={
+              <Button
+                color="inherit"
+                size="small"
+                startIcon={<CopyIcon fontSize="small" />}
+                onClick={() => copyUpdateCommand(updateStatus.hostUpdateCommand || 'cd ~/AegisSight && ./update.sh')}
+              >
+                {copiedCmd ? 'Copied!' : 'Copy'}
+              </Button>
+            }
+          >
+            <Typography variant="body2" sx={{ fontWeight: 600, mb: 0.5 }}>
+              {updateStatus.updateAvailable
+                ? `Update v${updateStatus.latestRelease?.version} is ready — run on your host server:`
+                : 'In-container Docker socket updates are disabled for security. To update from the host:'}
+            </Typography>
+            <Typography
+              component="code"
+              sx={{
+                display: 'inline-block',
+                fontFamily: "'JetBrains Mono', monospace",
+                fontSize: '0.78rem',
+                wordBreak: 'break-all',
+              }}
+            >
+              {updateStatus.hostUpdateCommand || 'cd ~/AegisSight && ./update.sh'}
+            </Typography>
+          </Alert>
+        )}
 
         {snapshotMsg && <Alert severity={snapshotMsg.ok ? 'success' : 'error'} sx={{ mb: 2 }}>{snapshotMsg.text}</Alert>}
 
@@ -531,7 +589,7 @@ export default function Settings() {
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 0.5 }}>
                     <Chip label={b.label} size="small" color={b.label === 'pre-update' ? 'primary' : 'success'} />
                     <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "'JetBrains Mono', monospace" }}>
-                      {b.commit.slice(0, 7)}
+                      {(b.commit || '').startsWith('v') ? b.commit : (b.commit || '').slice(0, 7)}
                     </Typography>
                   </Box>
                   <Typography variant="caption" color="text.secondary" display="block">
@@ -568,7 +626,9 @@ export default function Settings() {
                     <TableCell>
                       <Chip label={b.label} size="small" color={b.label === 'pre-update' ? 'primary' : b.label === 'pre-rollback' ? 'warning' : 'success'} />
                     </TableCell>
-                    <TableCell sx={{ fontFamily: "'JetBrains Mono', monospace" }}>{b.commit.slice(0, 7)}</TableCell>
+                    <TableCell sx={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                      {(b.commit || '').startsWith('v') ? b.commit : (b.commit || '').slice(0, 7)}
+                    </TableCell>
                     <TableCell>{new Date(b.createdAt).toLocaleString()}</TableCell>
                     <TableCell>{formatBytes(b.sizeBytes)}</TableCell>
                     <TableCell align="right">

@@ -66,6 +66,13 @@ const EVENT_LABELS = {
   test: 'Test Alert',
 };
 
+function parseUtcDate(ts) {
+  if (!ts || typeof ts !== 'string') return null;
+  const normalized = ts.includes('T') ? (ts.endsWith('Z') ? ts : `${ts}Z`) : `${ts.replace(' ', 'T')}Z`;
+  const date = new Date(normalized);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
 function SectionCard({ id, icon, title, subtitle, action, children }) {
   const theme = useTheme();
   return (
@@ -743,7 +750,10 @@ export default function Notifications() {
                   <Chip size="small" label={EVENT_LABELS[row.event_type] || row.event_type} variant="outlined" />
                   <Chip size="small" label={String(row.channel).toUpperCase()} color="primary" variant="outlined" />
                   <Typography variant="caption" color="text.secondary" sx={{ alignSelf: 'center' }}>
-                    {row.created_at ? formatDistanceToNow(new Date(`${row.created_at}Z`), { addSuffix: true }) : ''}
+                    {(() => {
+                      const d = parseUtcDate(row.created_at);
+                      return d ? formatDistanceToNow(d, { addSuffix: true }) : '';
+                    })()}
                   </Typography>
                 </Stack>
                 {row.error && (
@@ -808,11 +818,15 @@ export default function Notifications() {
                       />
                     </TableCell>
                     <TableCell sx={{ color: 'text.secondary', whiteSpace: 'nowrap' }}>
-                      <Tooltip title={row.created_at ? new Date(`${row.created_at}Z`).toLocaleString() : ''}>
-                        <span>
-                          {row.created_at ? formatDistanceToNow(new Date(`${row.created_at}Z`), { addSuffix: true }) : ''}
-                        </span>
-                      </Tooltip>
+                      {(() => {
+                        const d = parseUtcDate(row.created_at);
+                        if (!d) return '';
+                        return (
+                          <Tooltip title={d.toLocaleString()}>
+                            <span>{formatDistanceToNow(d, { addSuffix: true })}</span>
+                          </Tooltip>
+                        );
+                      })()}
                     </TableCell>
                   </TableRow>
                 ))}

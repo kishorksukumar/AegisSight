@@ -112,7 +112,7 @@ function AppShell({ onLogout, currentUser }) {
             </Typography>
           </Box>
         </Box>
-        <Chip label="v0.8.0" size="small" color="primary" variant="outlined" sx={{ height: 20, fontSize: '0.68rem' }} />
+        <Chip label="v0.8.1" size="small" color="primary" variant="outlined" sx={{ height: 20, fontSize: '0.68rem' }} />
       </Box>
 
       {/* Nav Links */}

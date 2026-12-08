@@ -1,4 +1,4 @@
-# AegisSight v0.8.0
+# AegisSight v0.8.1
 
 > Secure, self-hosted offsite backup management platform with real-time agent monitoring.
 

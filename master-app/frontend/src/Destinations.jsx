@@ -23,11 +23,19 @@ import {
   Refresh as RefreshIcon
 } from '@mui/icons-material';
 
+function parseUtcDate(ts) {
+  if (!ts || typeof ts !== 'string') return null;
+  const normalized = ts.includes('T') ? (ts.endsWith('Z') ? ts : `${ts}Z`) : `${ts.replace(' ', 'T')}Z`;
+  const date = new Date(normalized);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
 function DestinationHealthChip({ dest }) {
   const status = dest.health_status || 'unknown';
   if (status === 'healthy') {
+    const checkedAt = parseUtcDate(dest.last_health_check);
     return (
-      <Tooltip title={dest.last_health_check ? `Verified ${new Date(`${dest.last_health_check}Z`).toLocaleString()}` : 'Reachable'}>
+      <Tooltip title={checkedAt ? `Verified ${checkedAt.toLocaleString()}` : 'Reachable'}>
         <Chip icon={<HealthyIcon sx={{ fontSize: '15px !important' }} />} label="HEALTHY" color="success" variant="outlined" size="small" />
       </Tooltip>
     );

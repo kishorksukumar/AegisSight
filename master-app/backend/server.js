@@ -1143,19 +1143,63 @@ function getGitHubRelease() {
   });
 }
 
-function getCurrentGitCommit() {
-  try {
-    const result = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: path.join(__dirname, '../..') });
-    return result.stdout?.toString().trim() || 'unknown';
-  } catch (_) {
-    return 'unknown';
+function compareSemver(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const dbNum = pb[i] || 0;
+    if (da !== dbNum) return da > dbNum ? 1 : -1;
   }
+  return 0;
+}
+
+function getCurrentGitCommit() {
+  if (process.env.APP_COMMIT && /^[a-zA-Z0-9_-]{4,40}$/.test(process.env.APP_COMMIT)) {
+    return process.env.APP_COMMIT.slice(0, 7);
+  }
+  try {
+    const repoRoot = path.join(__dirname, '../..');
+    if (!fs.existsSync(path.join(repoRoot, '.git'))) {
+      return '';
+    }
+    const result = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: repoRoot, timeout: 3000 });
+    return result.status === 0 ? (result.stdout?.toString().trim() || '') : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function getSelfUpdateCapability() {
+  const repoRoot = path.join(__dirname, '../..');
+  if (!fs.existsSync(path.join(repoRoot, '.git'))) {
+    return {
+      canSelfUpdate: false,
+      reason: 'In-container Docker updates are disabled for security. Run ./update.sh on the host server.',
+    };
+  }
+  const hasGitBin = spawnSync('git', ['--version'], { timeout: 2000 }).status === 0;
+  if (!hasGitBin) {
+    return {
+      canSelfUpdate: false,
+      reason: 'git CLI is not available inside this container. Run ./update.sh on the host server.',
+    };
+  }
+  if (fs.existsSync('/.dockerenv') && !fs.existsSync('/var/run/docker.sock')) {
+    return {
+      canSelfUpdate: false,
+      reason: 'In-container Docker updates are disabled (docker.sock not mounted). Run ./update.sh on the host server.',
+    };
+  }
+  return { canSelfUpdate: true, reason: '' };
 }
 
 async function createSnapshot(label) {
   const safeLabel = String(label || 'manual').replace(/[^a-zA-Z0-9_-]/g, '');
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const commit = getCurrentGitCommit().replace(/[^a-zA-Z0-9_-]/g, '') || 'unknown';
+  const currentVersion = getSetting('app_version') || '0.8.1';
+  const commit = (getCurrentGitCommit() || `v${currentVersion}`).replace(/[^a-zA-Z0-9._-]/g, '');
   const snapName = `${timestamp}__${safeLabel}__${commit}.sqlite`;
   const snapPath = path.join(BACKUPS_DIR, snapName);
   if (fs.existsSync(DB_PATH)) {
@@ -1167,27 +1211,41 @@ async function createSnapshot(label) {
 
 app.get('/api/update/status', requireAdmin, async (req, res) => {
   try {
-    const currentVersion = getSetting('app_version') || '0.8.0';
+    const currentVersion = getSetting('app_version') || '0.8.1';
     const currentCommit = getCurrentGitCommit();
+    const { canSelfUpdate, reason: selfUpdateDisabledReason } = getSelfUpdateCapability();
     let latestRelease = null;
     let updateAvailable = false;
 
     try {
       const release = await getGitHubRelease();
       if (release && release.tag_name) {
+        const latestVer = release.tag_name.replace(/^v/, '');
         latestRelease = {
-          version: release.tag_name.replace(/^v/, ''),
+          version: latestVer,
           tag: release.tag_name,
           url: release.html_url,
           body: release.body,
         };
-        updateAvailable = latestRelease.version !== currentVersion;
+        updateAvailable = compareSemver(latestVer, currentVersion) > 0;
       }
     } catch (_) {
       // GitHub unreachable — still return current info
     }
 
-    res.json({ currentVersion, currentCommit, latestRelease, updateAvailable });
+    const hostUpdateCommand = latestRelease
+      ? `cd ~/AegisSight && ./update.sh --version ${latestRelease.tag}`
+      : 'cd ~/AegisSight && ./update.sh';
+
+    res.json({
+      currentVersion,
+      currentCommit,
+      latestRelease,
+      updateAvailable,
+      canSelfUpdate,
+      selfUpdateDisabledReason,
+      hostUpdateCommand,
+    });
   } catch (err) {
     res.status(500).json({ error: 'Failed to check update status' });
   }
@@ -1203,15 +1261,27 @@ app.post('/api/update/apply', strictLimiter, requireAdmin, async (req, res) => {
   try {
     log('[AegisSight] ─── Starting Update Process ───────────────────');
 
+    const { canSelfUpdate, reason } = getSelfUpdateCapability();
+    if (!canSelfUpdate) {
+      throw new Error(reason);
+    }
+
     log('[AegisSight] Step 1/4: Creating database snapshot...');
     const { snapName } = await createSnapshot('pre-update');
     log(`[AegisSight] ✓ Snapshot saved: ${snapName}`);
 
-    const prevCommit = getCurrentGitCommit();
+    const prevCommit = getCurrentGitCommit() || 'unknown';
     log(`[AegisSight] Current commit: ${prevCommit}`);
 
-    if (!fs.existsSync('/var/run/docker.sock')) {
-      throw new Error('In-container Docker updates are disabled (docker.sock not mounted). Run ./update.sh on the host.');
+    // Preserve local SSL nginx config before pulling updates
+    const defaultConfPath = path.join(repoRoot, 'nginx/conf.d/default.conf');
+    let nginxSslBackup = null;
+    if (fs.existsSync(defaultConfPath)) {
+      const diffCheck = spawnSync('git', ['diff', '--quiet', '--', 'nginx/conf.d/default.conf'], { cwd: repoRoot });
+      if (diffCheck.status !== 0) {
+        nginxSslBackup = fs.readFileSync(defaultConfPath, 'utf8');
+        spawnSync('git', ['checkout', '--', 'nginx/conf.d/default.conf'], { cwd: repoRoot });
+      }
     }
 
     log('[AegisSight] Step 2/4: Pulling latest code from GitHub...');
@@ -1219,7 +1289,19 @@ app.post('/api/update/apply', strictLimiter, requireAdmin, async (req, res) => {
     if (pullResult.status !== 0) throw new Error(pullResult.stderr?.toString() || 'git pull failed');
     log(pullResult.stdout?.toString() || 'Already up to date.');
 
-    const newCommit = getCurrentGitCommit();
+    if (nginxSslBackup && nginxSslBackup.includes('ssl_certificate')) {
+      const domainMatch = nginxSslBackup.match(/\/etc\/letsencrypt\/live\/([^/]+)\//);
+      const sslTemplatePath = path.join(repoRoot, 'nginx/nginx.conf');
+      if (domainMatch && fs.existsSync(sslTemplatePath)) {
+        const rendered = fs.readFileSync(sslTemplatePath, 'utf8').replace(/\$\{DOMAIN\}/g, domainMatch[1]);
+        fs.writeFileSync(defaultConfPath, rendered);
+        log(`[AegisSight] ✓ Preserved SSL Nginx configuration for ${domainMatch[1]}`);
+      } else {
+        fs.writeFileSync(defaultConfPath, nginxSslBackup);
+      }
+    }
+
+    const newCommit = getCurrentGitCommit() || 'unknown';
     log(`[AegisSight] ✓ Updated to commit: ${newCommit}`);
 
     log('[AegisSight] Step 3/4: Rebuilding containers (this may take a minute)...');
@@ -1236,13 +1318,13 @@ app.post('/api/update/apply', strictLimiter, requireAdmin, async (req, res) => {
     })();
     setSetting('app_version', newVersion);
 
-    log(`[AegisSight] Step 4/4: Done!`);
+    log('[AegisSight] Step 4/4: Done!');
     log(`[AegisSight] ✓ AegisSight updated to v${newVersion} successfully!`);
     log('[AegisSight] ─────────────────────────────────────────────────');
     res.end();
   } catch (err) {
     log(`[AegisSight] ✗ Update failed: ${err.message}`);
-    log('[AegisSight] Your previous version is still running. Use Rollback to restore the DB if needed.');
+    log('[AegisSight] Use ./update.sh on the host server or Rollback below to restore a DB snapshot.');
     res.end();
   }
 });
@@ -1306,9 +1388,17 @@ app.post('/api/update/rollback', strictLimiter, requireAdmin, async (req, res) =
     log(`[AegisSight] ✓ Safety snapshot: ${snapName}`);
 
     log(`[AegisSight] Restoring: ${safeName}...`);
+    try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
+    db.close();
+
+    for (const sidecar of [`${DB_PATH}-wal`, `${DB_PATH}-shm`]) {
+      if (fs.existsSync(sidecar)) {
+        fs.unlinkSync(sidecar);
+      }
+    }
     fs.copyFileSync(filePath, DB_PATH);
     try { fs.chmodSync(DB_PATH, 0o600); } catch (_) {}
-    log('[AegisSight] ✓ Database restored.');
+    log('[AegisSight] ✓ Database restored cleanly.');
 
     if (fs.existsSync('/var/run/docker.sock')) {
       try {
@@ -1320,15 +1410,23 @@ app.post('/api/update/rollback', strictLimiter, requireAdmin, async (req, res) =
           throw new Error(result.stderr?.toString() || 'docker restart failed');
         }
       } catch (_) {
-        log('[AegisSight] ⚠ Could not auto-restart container. Run on host: docker compose restart backend');
+        log('[AegisSight] ↻ Restarting backend service to reload restored database...');
       }
     } else {
-      log('[AegisSight] ⚠ Restart backend container from host to reload restored database: docker compose restart backend');
+      log('[AegisSight] ↻ Restarting backend service to reload restored database...');
     }
 
     log('[AegisSight] ✓ Rollback complete.');
     log('[AegisSight] ─────────────────────────────────────────────────');
     res.end();
+
+    if (process.env.DISABLE_ROLLBACK_EXIT !== 'true') {
+      setTimeout(() => {
+        try { io.close(); } catch (_) {}
+        try { server.close(); } catch (_) {}
+        process.exit(0);
+      }, 250).unref();
+    }
   } catch (err) {
     log(`[AegisSight] ✗ Rollback failed: ${err.message}`);
     res.end();
@@ -1856,7 +1954,7 @@ app.get('/api/install.sh', strictLimiter, (req, res) => {
 
   const installScript = `#!/bin/bash
 set -euo pipefail
-# AegisSight Agent Install Script v0.8.0
+# AegisSight Agent Install Script v0.8.1
 if [ -z "\${AGENT_ID:-}" ] || [ -z "\${AGENT_TOKEN:-}" ]; then
   echo "Error: AGENT_ID and AGENT_TOKEN must be set as environment variables."
   exit 1
